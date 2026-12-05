@@ -5,13 +5,28 @@ import {
     findAVItemPointIndex,
     getAVCellSelection,
     getAVItemSelection,
+    getAVSelectionRoot,
     reconcileAVSelectedItemIDs,
+    resolveAVSelectedCell,
     setAVCellSelection,
     setAVItemAnchorState,
     setAVItemSelectionState,
 } from "./selectionState";
 
 describe("database range selection helpers", () => {
+    it("resolves the selection root from an item instead of requiring a block ancestor", () => {
+        const root = {} as HTMLElement;
+        const item = {
+            closest: (selector: string) => {
+                assert.equal(selector, "[data-av-id][data-av-type]");
+                return root;
+            },
+        } as unknown as HTMLElement;
+
+        assert.equal(getAVSelectionRoot(item), root);
+        assert.equal(getAVSelectionRoot(), undefined);
+    });
+
     it("locates duplicate items by both group and item ID", () => {
         const items = [
             {groupID: "group-a", itemID: "item-1"},
@@ -58,6 +73,7 @@ describe("database range selection helpers", () => {
                 colID: focusCell.colID,
             },
             cells: [anchorCell, focusCell],
+            input: {groupID: focusCell.groupID, rowID: focusCell.rowID, colID: focusCell.colID},
         });
 
         collapseAVCellSelectionToAnchor(blockElement);
@@ -111,5 +127,38 @@ describe("database range selection helpers", () => {
             focus: point,
             cells: [],
         });
+    });
+
+    it("resolves a captured cell identity against the current database data", () => {
+        const previousCell = {id: "old-cell"} as IAVCell;
+        const currentCell = {id: "current-cell"} as IAVCell;
+        const column = {id: "asset-column", type: "mAsset", hidden: false} as IAVColumn;
+        const capturedCell = {
+            groupID: "",
+            rowID: "row-1",
+            colID: "asset-column",
+            rowIndex: 0,
+            colIndex: 0,
+            cell: previousCell,
+            column,
+        };
+        const data = {
+            view: {
+                id: "view",
+                groups: [],
+                columns: [column],
+                rows: [{id: "row-1", cells: [currentCell]}],
+            },
+        } as unknown as IAV;
+
+        const resolved = resolveAVSelectedCell(data, capturedCell);
+
+        assert.equal(resolved?.cell, currentCell);
+        assert.notEqual(resolved?.cell, previousCell);
+        assert.equal(resolveAVSelectedCell(data, {
+            groupID: "",
+            rowID: "missing-row",
+            colID: "asset-column",
+        }), undefined);
     });
 });

@@ -15,10 +15,11 @@ import {fetchPost} from "../util/fetch";
 import {showMessage} from "../dialog/message";
 import type {App} from "../index";
 import {resize} from "../protyle/util/resize";
-import {checkFold} from "../util/noRelyPCFunction";
+import {checkReferenceFold} from "../util/noRelyPCFunction";
 import {updateHotkeyAfterTip} from "../protyle/util/compatibility";
 import {getTopBarHeight} from "../layout/getTopBarHeight";
 import {activateAVLocateWithRetry} from "../protyle/render/av/locate";
+import {stickyRow} from "../protyle/render/av/row";
 import {
     IBlockPanelItemInfo,
     IBlockPanelRemovalOptions,
@@ -26,6 +27,11 @@ import {
     planBlockPanelRemoval
 } from "./panelRemoval";
 import {getBlockPanelLoadPlan} from "./panelLoad";
+import {positionBlockPanel} from "./panelPosition";
+import {isBlockPanelTargetAvailable, registerBlockPanelOwner} from "./panelOwnership";
+/// #if !MOBILE
+import {BacklinkContent} from "../layout/dock/BacklinkContent";
+/// #endif
 
 const BLOCK_PANEL_EDITOR_MIN_HEIGHT = 155;
 
@@ -38,15 +44,21 @@ export class BlockPanel {
     public x: number;
     public y: number;
     private isBacklink: boolean;
-    public editors: Protyle[] = [];
+    private previewEditors: Protyle[] = [];
+    public backlink?: BacklinkContent;
+    public get editors() {
+        return this.backlink?.editors || this.previewEditors;
+    }
     private observerResize: ResizeObserver;
     private observerLoad: IntersectionObserver;
-    private originalRefBlockIDs: IObject;
+    private originalRefBlockIDs: Record<string, string>;
     private editorResizeCleanup?: () => void;
+    private stickyFrame: number;
     private refDefElements = new Map<IRefDefs, HTMLElement>();
     private refDefEditors = new Map<IRefDefs, Protyle>();
     private refDefInfos = new Map<IRefDefs, IBlockPanelItemInfo>();
     private destroying = false;
+    private canShow: () => boolean;
 
     // x,y 和 targetElement 二选一必传
     constructor(options: {
@@ -54,9 +66,11 @@ export class BlockPanel {
         targetElement?: HTMLElement,
         refDefs: IRefDefs[]
         isBacklink: boolean,
-        originalRefBlockIDs?: IObject,  // isBacklink 为 true 时有效
+        originalRefBlockIDs?: Record<string, string>,  // isBacklink 为 true 时有效
         x?: number,
         y?: number,
+        canShow?: () => boolean,
+        backlink?: {blockId: string, rootId: string, notebookId: string},
     }) {
         this.id = genUUID();
         this.targetElement = options.targetElement;
@@ -66,9 +80,11 @@ export class BlockPanel {
         this.y = options.y;
         this.isBacklink = options.isBacklink;
         this.originalRefBlockIDs = options.originalRefBlockIDs;
+        this.canShow = options.canShow;
 
         this.element = document.createElement("div");
         this.element.classList.add("block__popover");
+        registerBlockPanelOwner(this.element, this.targetElement);
 
         const parentElement = hasClosestByClassName(this.targetElement, "block__popover", true);
         let level = 1;
@@ -98,7 +114,7 @@ export class BlockPanel {
         this.element.addEventListener("dblclick", (event) => {
             const target = event.target as HTMLElement;
             const iconsElement = hasClosestByClassName(target, "block__icons");
-            if (iconsElement) {
+            if (iconsElement && (!this.backlink || iconsElement === this.element.firstElementChild)) {
                 const pingElement = iconsElement.querySelector('[data-type="pin"]');
                 if (this.element.getAttribute("data-pin") === "true") {
                     pingElement.setAttribute("aria-label", window.siyuan.languages.pin);
@@ -120,7 +136,8 @@ export class BlockPanel {
 
             let target = event.target as HTMLElement;
             while (target && !target.isEqualNode(this.element)) {
-                if (target.classList.contains("block__icon") || target.classList.contains("block__logo")) {
+                if ((target.classList.contains("block__icon") || target.classList.contains("block__logo")) &&
+                    (!this.backlink || target.parentElement === this.element.firstElementChild)) {
                     const type = target.getAttribute("data-type");
                     if (type === "close") {
                         this.destroy();
@@ -139,7 +156,7 @@ export class BlockPanel {
                         openNewWindowById(this.refDefs[0].refID);
                         /// #endif
                     } else if (type === "stickTab") {
-                        checkFold(this.refDefs[0].refID, (zoomIn, action) => {
+                        checkReferenceFold(this.refDefs[0].refID, (zoomIn, action) => {
                             openFileById({
                                 app: options.app,
                                 id: this.refDefs[0].refID,
@@ -161,9 +178,10 @@ export class BlockPanel {
         /// #if !MOBILE
         moveResize(this.element, () => {
             this.pin();
+            this.scheduleStickyRows();
         });
         /// #endif
-        this.render();
+        this.render(options.backlink);
     }
 
     private pin() {
@@ -187,10 +205,25 @@ export class BlockPanel {
 
     private resizeEditor(editor: Protyle) {
         resize(editor.protyle);
+        this.scheduleStickyRows();
         editor.protyle.scroll.element.parentElement.style.setProperty(
             "--b3-dynamicscroll-width",
             Math.min(editor.protyle.contentElement.clientHeight - 49, 200) + "px"
         );
+    }
+
+    private scheduleStickyRows() {
+        cancelAnimationFrame(this.stickyFrame);
+        this.stickyFrame = requestAnimationFrame(() => {
+            if (!this.element) {
+                return;
+            }
+            this.editors.forEach(({protyle}) => {
+                protyle.wysiwyg.element.querySelectorAll('.av[data-render="true"]').forEach((item: HTMLElement) => {
+                    stickyRow(item, protyle.contentElement, "all");
+                });
+            });
+        });
     }
 
     private getEditor(editorElement: HTMLElement) {
@@ -272,6 +305,16 @@ export class BlockPanel {
 
     public removeEditors(options: IBlockPanelRemovalOptions) {
         if (!this.element) {
+            return;
+        }
+        if (this.backlink) {
+            if (matchesBlockPanelRemoval({notebookId: this.backlink.notebookId, rootID: this.backlink.rootId}, options) ||
+                this.editors.some(editor => matchesBlockPanelRemoval({
+                    notebookId: editor.protyle.notebookId, rootID: editor.protyle.block.rootID,
+                }, options)) || Array.from(this.element.querySelectorAll("[data-notebook-id]"))
+                .some(element => element.getAttribute("data-notebook-id") === options.notebookId)) {
+                this.dispose();
+            }
             return;
         }
         const removalPlan = planBlockPanelRemoval(this.refDefs, (refDef) => {
@@ -455,6 +498,9 @@ export class BlockPanel {
                     }
                     if (afterCB) {
                         afterCB();
+                        if (!this.element) {
+                            return;
+                        }
                     }
                     if (isInitialRender) {
                         isInitialRender = false;
@@ -472,6 +518,7 @@ export class BlockPanel {
                     if (this.refDefs.length > 1 && editor.protyle.element.dataset.resized !== "true") {
                         this.setAutoEditorHeight(editor);
                     }
+                    this.scheduleStickyRows();
                     // 由于 afterCB 中高度的设定，需在之后再进行设定
                     // 49 = 16（上图标）+16（下图标）+8（padding）+9（底部距离）
                     editor.protyle.scroll.element.parentElement.setAttribute("style", `--b3-dynamicscroll-width:${Math.min(editor.protyle.contentElement.clientHeight - 49, 200)}px;`);
@@ -482,11 +529,36 @@ export class BlockPanel {
         });
     }
 
-    public destroy() {
+    public destroy(removeMenu = true) {
         if (!this.element || this.destroying) {
             return;
         }
+        if (this.backlink && this.editors.length) {
+            this.destroying = true;
+            this.pin();
+            this.element.setAttribute("inert", "");
+            const menuZIndex = window.siyuan.menus.menu.element.style.zIndex;
+            void Promise.all(this.editors.map(editor => editor.flushPendingTransactions())).then(() => {
+                this.dispose(removeMenu && window.siyuan.menus.menu.element.style.zIndex === menuZIndex);
+            }).catch(error => {
+                if (!this.element) {
+                    return;
+                }
+                this.destroying = false;
+                this.element.removeAttribute("inert");
+                showMessage(error.message);
+            });
+            return;
+        }
+        this.dispose(removeMenu);
+    }
+
+    private dispose(removeMenu = true) {
+        if (!this.element) {
+            return;
+        }
         this.destroying = true;
+        cancelAnimationFrame(this.stickyFrame);
         this.editorResizeCleanup?.();
         this.observerResize?.disconnect();
         this.observerLoad?.disconnect();
@@ -496,13 +568,16 @@ export class BlockPanel {
                 return true;
             }
         });
-        if (this.editors.length > 0) {
+        if (this.backlink) {
+            this.backlink.destroy();
+            this.backlink = undefined;
+        } else if (this.editors.length > 0) {
             this.editors.forEach(item => {
                 // https://github.com/siyuan-note/siyuan/issues/8199
                 hideElements(["util"], item.protyle);
                 item.destroy();
             });
-            this.editors = [];
+            this.previewEditors = [];
         }
         this.refDefElements.clear();
         this.refDefEditors.clear();
@@ -513,19 +588,19 @@ export class BlockPanel {
         this.targetElement = undefined;
         // 移除弹出上使用右键菜单
         const menuLevel = parseInt(window.siyuan.menus.menu.element.dataset.from);
-        if (menuLevel && menuLevel >= level && window.siyuan.menus.menu.element.dataset.from?.includes("popover")) {
+        if (removeMenu && menuLevel && menuLevel >= level && window.siyuan.menus.menu.element.dataset.from?.includes("popover")) {
             // https://github.com/siyuan-note/siyuan/issues/9854 右键菜单不是从浮窗中弹出的则不进行移除
             window.siyuan.menus.menu.remove();
         }
     }
 
-    private render() {
+    private render(backlink?: {blockId: string, rootId: string, notebookId: string}) {
         if (!document.body.contains(this.element)) {
             this.destroy();
             return;
         }
         let openHTML = "";
-        if (this.refDefs.length === 1) {
+        if (!backlink && this.refDefs.length === 1) {
             openHTML = `<span data-type="stickTab" class="block__icon block__icon--show b3-tooltips b3-tooltips__sw" aria-label="${window.siyuan.languages.openInNewTab}${updateHotkeyAfterTip(window.siyuan.config.keymap.editor.general.openInNewTab.custom)}"><svg><use xlink:href="#iconOpen"></use></svg></span>
 <span class="fn__space"></span>`;
             /// #if !BROWSER
@@ -540,7 +615,9 @@ export class BlockPanel {
     <span data-type="close" class="block__icon block__icon--show b3-tooltips b3-tooltips__sw" aria-label="${window.siyuan.languages.close}${updateHotkeyAfterTip(window.siyuan.config.keymap.general.closeTab.custom)}"><svg><use xlink:href="#iconClose"></use></svg></span>
 </div>
 <div class="block__content">`;
-        if (this.refDefs.length === 0) {
+        if (backlink) {
+            html += '<div class="block__backlinks fn__flex-1"></div>';
+        } else if (this.refDefs.length === 0) {
             html += `<div class="ft__smaller ft__smaller ft__secondary b3-form__space--small" contenteditable="false">${window.siyuan.languages.refExpired}</div>`;
         } else {
             let editorResizeHTML = "";
@@ -559,10 +636,33 @@ export class BlockPanel {
         }
         this.element.innerHTML = html;
         /// #if !MOBILE
+        if (backlink) {
+            this.element.classList.add("block__popover--backlinks");
+            this.backlink = new BacklinkContent({
+                app: this.app,
+                element: this.element.querySelector(".block__backlinks"),
+                ...backlink,
+                type: "local",
+                onlyBacklinks: true,
+                surface: "popover",
+            });
+            positionBlockPanel(this.element, this.targetElement.getBoundingClientRect());
+            this.element.classList.add("block__popover--open");
+            this.element.style.zIndex = (++window.siyuan.zIndex).toString();
+            this.targetElement.style.cursor = "";
+            this.observerResize = new ResizeObserver(() => {
+                this.editors.forEach(editor => editor.resize());
+            });
+            this.observerResize.observe(this.element);
+            return;
+        }
+        /// #endif
+        /// #if !MOBILE
         this.bindEditorResize();
         /// #endif
         let resizeTimeout: number;
         this.observerResize = new ResizeObserver(() => {
+            this.scheduleStickyRows();
             clearTimeout(resizeTimeout);
             resizeTimeout = window.setTimeout(() => {
                 this.editors.forEach(item => {
@@ -588,6 +688,14 @@ export class BlockPanel {
                     if (!document.contains(this.element)) {
                         return;
                     }
+                    if ((this.canShow && !this.canShow()) ||
+                        (!this.element.classList.contains("block__popover--open") && this.targetElement &&
+                            !isBlockPanelTargetAvailable(this.targetElement))) {
+                        // 尚未展示的浮窗不能关闭其他浮窗上的菜单。
+                        this.destroy(false);
+                        return;
+                    }
+                    this.canShow = undefined;
                     let targetRect;
                     if (this.targetElement && this.targetElement.classList.contains("protyle-wysiwyg__embed")) {
                         targetRect = this.targetElement.getBoundingClientRect();
@@ -610,23 +718,10 @@ export class BlockPanel {
                         } else {
                             targetRect = this.targetElement.getBoundingClientRect();
                         }
-                        // 下部位置大的话就置于下部 https://ld246.com/article/1690333302147
-                        if (window.innerHeight - targetRect.bottom - 4 > targetRect.top + 12) {
-                            this.element.style.maxHeight = Math.floor(window.innerHeight - targetRect.bottom - 12) + "px";
-                        }
-                        // 靠边不宜拖拽 https://github.com/siyuan-note/siyuan/issues/2937
-                        setPosition(this.element, targetRect.left, targetRect.bottom + 4, targetRect.height + 12, 8);
+                        positionBlockPanel(this.element, targetRect);
                     } else if (typeof this.x === "number" && typeof this.y === "number") {
                         setPosition(this.element, this.x, this.y);
                         this.element.style.maxHeight = Math.floor(window.innerHeight - Math.max(this.y, topBarHeight) - 12) + "px";
-                    }
-                    const elementRect = this.element.getBoundingClientRect();
-                    if (this.targetElement && !this.targetElement.classList.contains("protyle-wysiwyg__embed")) {
-                        if (elementRect.top < targetRect.top) {
-                            this.element.style.maxHeight = Math.floor(targetRect.top - elementRect.top - 8) + "px";
-                        } else {
-                            this.element.style.maxHeight = Math.floor(window.innerHeight - elementRect.top - 8) + "px";
-                        }
                     }
                     this.element.classList.add("block__popover--open");
                     this.element.style.zIndex = (++window.siyuan.zIndex).toString();
@@ -640,6 +735,7 @@ export class BlockPanel {
         }
 
         this.element.querySelector(".block__content").addEventListener("scroll", () => {
+            this.scheduleStickyRows();
             this.editors.forEach(item => {
                 hideElements(["gutter"], item.protyle);
             });

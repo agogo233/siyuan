@@ -1,3 +1,7 @@
+// SiYuan - https://github.com/siyuan-note/siyuan
+// Copyright (c) 2020-present, b3log.org
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 package model
 
 import (
@@ -28,6 +32,30 @@ func TestManagedEncryptedExportRevocation(t *testing.T) {
 	RevokeManagedEncryptedExportsForBox(boxID)
 	if _, _, ok = ResolveManagedEncryptedExport(relativePath); ok {
 		t.Fatal("revoked managed export remained downloadable")
+	}
+}
+
+func TestNormalExportAvoidsEncryptedNamespace(t *testing.T) {
+	oldTempDir := util.TempDir
+	util.TempDir = t.TempDir()
+	t.Cleanup(func() { util.TempDir = oldTempDir })
+	boxID := "20260907120000-export1"
+	for _, name := range []string{boxID, boxID + "/nested", "./" + boxID, "ordinary", boxID + ".md"} {
+		safeName := normalExportTempName(name)
+		if IsManagedEncryptedExportPath(filepath.ToSlash(safeName)) {
+			t.Fatalf("ordinary export entered the encrypted namespace: %q", safeName)
+		}
+		filePath := filepath.Join(util.TempDir, "export", safeName, "result.txt")
+		if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filePath, []byte("ordinary export"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		clearEncryptedExportTempOnBoot()
+		if _, err := os.Stat(filePath); err != nil {
+			t.Fatalf("encrypted export cleanup removed ordinary export: %v", err)
+		}
 	}
 }
 
@@ -118,6 +146,10 @@ func TestMobileExportLeaseExpiresAndReleasesBoxLock(t *testing.T) {
 }
 
 func TestMobileExportLeaseStreamsEncryptedAsset(t *testing.T) {
+	originalConf := Conf
+	Conf = NewAppConf()
+	Conf.Editor.Store(&conf.Editor{})
+	t.Cleanup(func() { Conf = originalConf })
 	originalDataDir := util.DataDir
 	originalTempDir := util.TempDir
 	originalWorkspaceDir := util.WorkspaceDir
@@ -203,6 +235,52 @@ func TestMobileExportLeaseStreamsEncryptedAsset(t *testing.T) {
 	ReleaseMobileExportLease(lease.ID)
 	if _, err = os.Stat(cleanupDir); !os.IsNotExist(err) {
 		t.Fatalf("releasing the lease should remove plaintext temp data: %v", err)
+	}
+
+	assetRef := "assets/" + diskName + "?box=" + boxID + "#preview"
+	sharedPath, err := PrepareAssetForExternalShare(assetRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(sharedPath) != originalName {
+		t.Fatalf("unexpected shared file name: %q", sharedPath)
+	}
+	shared, err := os.ReadFile(sharedPath)
+	if err != nil || !bytes.Equal(shared, plaintext) {
+		t.Fatalf("unexpected shared content: %d bytes, %v", len(shared), err)
+	}
+	LockBox(boxID)
+	if _, err = os.Stat(sharedPath); !os.IsNotExist(err) {
+		t.Fatalf("locking the notebook should remove the shared plaintext: %v", err)
+	}
+	if _, err = PrepareAssetForExternalShare(assetRef); err == nil {
+		t.Fatal("sharing a locked asset should fail")
+	}
+}
+
+func TestPrepareAssetForExternalShareUsesOriginalFile(t *testing.T) {
+	originalConf := Conf
+	Conf = NewAppConf()
+	Conf.FileTree.Store(conf.NewFileTree())
+	t.Cleanup(func() { Conf = originalConf })
+	oldWorkspace, oldData := util.WorkspaceDir, util.DataDir
+	util.WorkspaceDir = t.TempDir()
+	util.DataDir = filepath.Join(util.WorkspaceDir, "data")
+	t.Cleanup(func() { util.WorkspaceDir, util.DataDir = oldWorkspace, oldData })
+	original := filepath.Join(util.DataDir, "assets", "image #1.png")
+	if err := os.MkdirAll(filepath.Dir(original), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(original, []byte("original image"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if shared, err := PrepareAssetForExternalShare("assets/image%20%231.png#preview"); err != nil || shared != original {
+		t.Fatalf("share should use original asset: %q, %v", shared, err)
+	}
+	for _, invalid := range []string{"assets/missing.png", "assets/../conf.json", "https://example.com/image.png"} {
+		if shared, err := PrepareAssetForExternalShare(invalid); err == nil || shared != "" {
+			t.Fatalf("share accepted %q: %q, %v", invalid, shared, err)
+		}
 	}
 }
 

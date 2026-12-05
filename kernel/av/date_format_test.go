@@ -1,18 +1,6 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package av
 
@@ -84,5 +72,20 @@ func TestCreatedAndUpdatedDateDisplayFormat(t *testing.T) {
 	updated.FormatDate(DateDisplayFormatYearMonthDay, true)
 	if "2024/03/05" != updated.FormattedContent {
 		t.Fatalf("unexpected updated date: %q", updated.FormattedContent)
+	}
+}
+
+func TestFormattedValueDateWithoutEndTimestamp(t *testing.T) {
+	start := time.Date(2024, time.March, 5, 0, 0, 0, 0, time.Local).UnixMilli()
+	for _, enabled := range []bool{false, true} {
+		date := NewFormattedValueDate(start, 0, DateFormatNone, true, enabled)
+		if date.IsNotEmpty2 || date.HasEndDate != enabled || "2024-03-05" != date.FormattedContent {
+			t.Fatalf("unexpected date without an end timestamp: %+v", date)
+		}
+	}
+	negative := time.Date(1969, time.December, 1, 0, 0, 0, 0, time.Local).UnixMilli()
+	date := NewFormattedValueDate(negative, negative, DateFormatNone, true, true)
+	if !date.IsNotEmpty2 || "1969-12-01 → 1969-12-01" != date.FormattedContent {
+		t.Fatalf("unexpected date range before the Unix epoch: %+v", date)
 	}
 }

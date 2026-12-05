@@ -4,14 +4,16 @@ import {listCapabilityManifests} from "../../../layout/dock/agent/frontendCapabi
 import {
     AgentActionApprovalDecision,
     AgentApprovalDecision,
+    CapabilityDecision,
+    IAgentApprovalOverridePatch,
+    actionApprovalPatch,
+    approvalOverridePatch,
+    capabilityOverridesPatch,
     getCapabilityActionApproval,
     resolveCapabilityApproval,
-    updateCapabilityActionApproval,
-    updateCapabilityApproval,
 } from "./aiCapabilityPolicy";
 import {aiConfigApi} from "./aiRuntime";
 
-type CapabilityDecision = "allow" | "deny";
 type CapabilityScope = "agent" | "mcp";
 
 const escapeAttribute = (value: string) => escapeAttr(escapeHtml(value));
@@ -35,6 +37,7 @@ interface ICapabilityInfo {
     ownerId?: string;
     ownerName?: string;
     runtime: "kernel" | "plugin-worker" | "mcp" | "browser";
+    agentOnly?: boolean;
     available: boolean;
     actions?: ICapabilityActionInfo[];
 }
@@ -80,7 +83,8 @@ const getManifestActions = (capability: ReturnType<typeof listCapabilityManifest
 
 const getAllCapabilities = (backend: ICapabilityInfo[], scope: CapabilityScope): ICapabilityInfo[] => {
     if (scope === "mcp") {
-        return backend.filter((capability) => capability.source !== "mcp" && capability.runtime !== "mcp").sort((a, b) => {
+        return backend.filter((capability) => !capability.agentOnly && capability.source !== "mcp" &&
+            capability.runtime !== "mcp").sort((a, b) => {
             const group = getGroupLabel(a).localeCompare(getGroupLabel(b));
             return group || a.id.localeCompare(b.id);
         });
@@ -124,38 +128,28 @@ const addUnavailableCapabilities = (capabilities: ICapabilityInfo[], scope: Capa
     });
 };
 
-const saveCapabilityPolicy = (scope: CapabilityScope, policy: Config.ICapabilityPolicy, onApplied: () => void) => {
+const saveCapabilityPolicy = (scope: CapabilityScope, overrides: Record<string, string>, onApplied: () => void) => {
     const path = scope === "agent" ? "agent.capabilityPolicy" : "mcp.exposurePolicy";
-    aiConfigApi.patch(path, policy, onApplied);
+    aiConfigApi.patch(path, {overrides}, onApplied);
 };
 
-const saveApprovalPolicy = (policy: Config.IAgent["approvalPolicy"], onApplied: () => void) => {
-    aiConfigApi.patch("agent.approvalPolicy", policy, onApplied);
+// 仅提交本次改动的审批覆盖项，避免用旧快照覆盖其他能力的设置。
+const saveApprovalPolicy = (overrides: Record<string, IAgentApprovalOverridePatch>, onApplied: () => void) => {
+    aiConfigApi.patch("agent.approvalPolicy", {overrides}, onApplied);
 };
 
 const setCapabilitiesDecision = (scope: CapabilityScope, ids: string[], decision: CapabilityDecision,
                                   onApplied: () => void) => {
-    const policy = getCapabilityPolicy(scope);
-    const overrides = {...policy.overrides};
-    ids.forEach((id) => {
-        if (decision === policy.default) {
-            delete overrides[id];
-        } else {
-            overrides[id] = decision;
-        }
-    });
-    saveCapabilityPolicy(scope, {...policy, overrides}, onApplied);
+    saveCapabilityPolicy(scope, capabilityOverridesPatch(getCapabilityPolicy(scope).default, ids, decision), onApplied);
 };
 
 const setCapabilityApproval = (id: string, decision: AgentApprovalDecision, onApplied: () => void) => {
-    const policy = getApprovalPolicy();
-    saveApprovalPolicy(updateCapabilityApproval(policy, id, decision), onApplied);
+    saveApprovalPolicy({[id]: approvalOverridePatch(getApprovalPolicy().default, decision)}, onApplied);
 };
 
 const setCapabilityActionApproval = (id: string, action: string, decision: AgentActionApprovalDecision,
                                      onApplied: () => void) => {
-    const policy = getApprovalPolicy();
-    saveApprovalPolicy(updateCapabilityActionApproval(policy, id, action, decision), onApplied);
+    saveApprovalPolicy({[id]: actionApprovalPatch(action, decision)}, onApplied);
 };
 
 const capabilityMatches = (capability: ICapabilityInfo, query: string) => {
@@ -169,7 +163,7 @@ const capabilityMatches = (capability: ICapabilityInfo, query: string) => {
         capability.description,
         getGroupLabel(capability),
         ...(capability.actions || []).map((action) => action.name),
-    ].some((value) => value?.toLocaleLowerCase().includes(query));
+    ].some((value) => value?.toLowerCase().includes(query));
 };
 
 const getCapabilityViewHost = (root: HTMLElement) =>
@@ -190,6 +184,7 @@ const ensureAgentCapabilityView = (root: HTMLElement) => {
 
 const closeAgentCapabilityView = (view: HTMLElement) => {
     view.classList.remove("config__view--show");
+    view.dispatchEvent(new CustomEvent("siyuan-setting-detail-closed", {bubbles: true}));
 };
 
 const showAgentCapabilityLoading = (root: HTMLElement) => {
@@ -201,7 +196,7 @@ const showAgentCapabilityLoading = (root: HTMLElement) => {
     </div>
 </div>
 <div class="b3-dialog__body fn__flex-1 fn__flex-center">
-    <img src="/stage/loading-pure.svg" style="height:64px;width:64px;">
+    <span class="b3-loading" aria-hidden="true"></span>
 </div>`;
     view.onchange = null;
     view.onclick = (event) => {
@@ -238,10 +233,10 @@ const openAgentCapabilityView = (settingRoot: HTMLElement, backendCapabilities: 
                 <div class="fn__hr--small"></div>
                 <div class="b3-form__icon">
                     <svg class="b3-form__icon-icon"><use xlink:href="#iconSearch"></use></svg>
-                    <input class="b3-text-field b3-form__icon-input fn__block" data-type="searchAgentCapabilities" placeholder="${escapeAttribute(window.siyuan.languages.agentCapabilitiesSearch)}">
+                    <input spellcheck="false" class="b3-text-field b3-form__icon-input fn__block" data-type="searchAgentCapabilities" placeholder="${escapeAttribute(window.siyuan.languages.agentCapabilitiesSearch)}">
                 </div>
             </div>
-            <label class="fn__flex b3-label config-item config-wrap">
+            <label class="fn__flex b3-label config-item">
                 <div class="fn__flex-1">
                     <div class="config-name">${window.siyuan.languages.agentCapabilitiesOnlySelected}</div>
                     <div class="b3-label__text" data-type="agentCapabilitySelectedCount"></div>
@@ -272,7 +267,7 @@ const openAgentCapabilityView = (settingRoot: HTMLElement, backendCapabilities: 
         view.querySelectorAll<HTMLElement>("[data-capability-scope]").forEach((item) => {
             item.classList.toggle("item--focus", item.dataset.capabilityScope === scope);
         });
-        const normalizedQuery = query.trim().toLocaleLowerCase();
+        const normalizedQuery = query.trim().toLowerCase();
         const visible = capabilities.filter((capability) =>
             (!onlySelected || isCapabilityAllowed(capability.id, scope)) && capabilityMatches(capability, normalizedQuery));
         const groups = new Map<string, ICapabilityInfo[]>();
@@ -299,7 +294,7 @@ const openAgentCapabilityView = (settingRoot: HTMLElement, backendCapabilities: 
             const actions = capability.actions || [];
             const opened = scope === "agent" && expanded.has(capability.id);
             return `<div class="b3-label config-item" data-capability-id="${escapeAttribute(capability.id)}">
-    <div class="fn__flex config-wrap">
+    <div class="fn__flex">
         ${scope === "agent" ? `<button class="block__icon block__icon--show config-agent-capability__expand" data-type="toggleAgentCapabilityActions" aria-label="${escapeAttribute(window.siyuan.languages.config)}"><svg style="transform:rotate(${opened ? "90deg" : "0"});"><use xlink:href="#iconRight"></use></svg></button>` : ""}
         <div class="fn__flex-1 config-agent-capability__main">
             <div class="config-name">${escapeHtml(capability.title || capability.name)}</div>
@@ -313,7 +308,7 @@ const openAgentCapabilityView = (settingRoot: HTMLElement, backendCapabilities: 
         <div class="b3-label b3-label--inner">
             <div class="b3-label__text"><code>${escapeHtml(capability.id)}</code></div>
         </div>
-        <label class="fn__flex b3-label b3-label--inner config-wrap">
+        <label class="fn__flex b3-label b3-label--inner">
             <span class="fn__flex-1">${window.siyuan.languages.agentCapabilitiesCapabilityApprovalMode}</span>
             <span class="fn__space"></span>
             <select class="b3-select" data-type="toggleAgentCapabilityApproval">
@@ -325,7 +320,7 @@ const openAgentCapabilityView = (settingRoot: HTMLElement, backendCapabilities: 
         ${actions.length > 0 ? `<div class="b3-label b3-label--inner config-name fn__flex">
             <span class="fn__flex-1">${window.siyuan.languages.agentCapabilitiesActionApprovalMode}</span>
         </div>
-        ${actions.map((action) => `<label class="fn__flex b3-label b3-label--inner config-wrap">
+        ${actions.map((action) => `<label class="fn__flex b3-label b3-label--inner">
         <code class="fn__flex-1">${escapeHtml(action.name)}</code>
         <span class="fn__space"></span>
         <select class="b3-select" data-type="toggleAgentCapabilityActionApproval" data-capability-action="${escapeAttribute(action.name)}">

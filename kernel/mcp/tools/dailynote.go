@@ -1,22 +1,11 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package tools
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/siyuan-note/siyuan/kernel/model"
@@ -25,18 +14,25 @@ import (
 
 var DailynoteTool = &Tool{
 	Name:        "dailynote",
-	Description: "Daily note operations. Actions: create(notebook) — create/open today's note, append(notebook, data, dataType?) / prepend(...) add a block.",
+	Description: "Daily note operations. Actions: create(notebook) — create/open today's note, append(notebook, data, dataType?) / prepend(...) add a block to today's note. append/prepend create today's note automatically if it does not exist; no preliminary create call is needed.",
+	EffectScope: EffectScopeLocal,
+	ActionEffects: map[string]ToolEffects{
+		"create":  {LocalWrite: true},
+		"append":  {LocalWrite: true},
+		"prepend": {LocalWrite: true},
+	},
 	InputSchema: ToolSchema{
 		Type: "object",
 		Properties: map[string]Property{
 			"action":   {Type: "string", Description: "Operation", Enum: []string{"create", "append", "prepend"}},
 			"notebook": {Type: "string", Description: "Notebook ID"},
-			"data":     {Type: "string", Description: "Content in markdown or dom (for append/prepend)"},
+			"data":     {Type: "string", Description: "Content in markdown or dom (for append/prepend).\n\n" + markdownContentSyntax},
 			"dataType": {Type: "string", Description: "Content type: markdown or dom", Enum: []string{"markdown", "dom"}},
 		},
 		Required: []string{"action", "notebook"},
 	},
-	Handler: dailynoteHandler,
+	Handler:        dailynoteHandler,
+	ContextHandler: dailynoteContextHandler,
 }
 
 func init() {
@@ -44,14 +40,18 @@ func init() {
 }
 
 func dailynoteHandler(args map[string]any) (CallToolResult, error) {
+	return dailynoteContextHandler(context.Background(), args)
+}
+
+func dailynoteContextHandler(ctx context.Context, args map[string]any) (CallToolResult, error) {
 	action, _ := args["action"].(string)
 	switch action {
 	case "create":
 		return dailynoteCreate(args)
 	case "append":
-		return dailynoteAppend(args)
+		return dailynoteAppend(ctx, args)
 	case "prepend":
-		return dailynotePrepend(args)
+		return dailynotePrepend(ctx, args)
 	}
 	return CallToolResult{
 		Content: []ContentItem{{Type: "text", Text: "unknown action '" + action + "', expected one of: [create, append, prepend]"}},
@@ -82,7 +82,7 @@ func dailynoteCreate(args map[string]any) (CallToolResult, error) {
 	return CallToolResult{Content: []ContentItem{{Type: "text", Text: fmt.Sprintf("daily note %s: %s (path: %s)", status, id, p)}}}, nil
 }
 
-func dailynoteAppend(args map[string]any) (CallToolResult, error) {
+func dailynoteAppend(ctx context.Context, args map[string]any) (CallToolResult, error) {
 	data, dataType := getBlockData(args)
 	if data == "" {
 		return CallToolResult{Content: []ContentItem{{Type: "text", Text: "data is required"}}, IsError: true}, nil
@@ -109,18 +109,18 @@ func dailynoteAppend(args map[string]any) (CallToolResult, error) {
 	transactions := []*model.Transaction{{
 		DoOperations: []*model.Operation{{
 			Action:   "appendInsert",
-			Data:     data,
+			Data:     markAgentWriteDOM(ctx, data),
 			ParentID: parentID,
 		}},
 	}}
 
 	model.PerformTransactions(&transactions)
-	model.FlushTxQueue()
+	model.WaitForTransactions(transactions)
 	util.PushReloadProtyle(parentID)
 	return CallToolResult{Content: []ContentItem{{Type: "text", Text: fmt.Sprintf("block appended to daily note: %s", parentID)}}}, nil
 }
 
-func dailynotePrepend(args map[string]any) (CallToolResult, error) {
+func dailynotePrepend(ctx context.Context, args map[string]any) (CallToolResult, error) {
 	data, dataType := getBlockData(args)
 	if data == "" {
 		return CallToolResult{Content: []ContentItem{{Type: "text", Text: "data is required"}}, IsError: true}, nil
@@ -147,13 +147,13 @@ func dailynotePrepend(args map[string]any) (CallToolResult, error) {
 	transactions := []*model.Transaction{{
 		DoOperations: []*model.Operation{{
 			Action:   "prependInsert",
-			Data:     data,
+			Data:     markAgentWriteDOM(ctx, data),
 			ParentID: parentID,
 		}},
 	}}
 
 	model.PerformTransactions(&transactions)
-	model.FlushTxQueue()
+	model.WaitForTransactions(transactions)
 	util.PushReloadProtyle(parentID)
 	return CallToolResult{Content: []ContentItem{{Type: "text", Text: fmt.Sprintf("block prepended to daily note: %s", parentID)}}}, nil
 }

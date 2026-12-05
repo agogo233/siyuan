@@ -6,7 +6,7 @@
 		"id": "20200813131152-0wk5akh",
 		"title": "在内容块中遨游",
 		"type": "doc",
-		"updated": "20260810212846"
+		"updated": "20261106164550"
 	},
 	"Children": [
 		{
@@ -134,7 +134,7 @@
 			"HeadingLevel": 2,
 			"Properties": {
 				"id": "20210428224949-wtjqkhb",
-				"updated": "20260809232000"
+				"updated": "20261106164550"
 			},
 			"Children": [
 				{
@@ -184,7 +184,7 @@
 							"Children": [
 								{
 									"Type": "NodeText",
-									"Data": "在块标菜单中选择聚焦后，编辑器会聚焦到该内容块"
+									"Data": "在块标菜单中选择聚焦后，编辑器会聚焦到该内容块；选中嵌入内容时，编辑器顶部的面包屑最多显示到嵌入块本身，可聚焦嵌入块或打开原文档"
 								}
 							]
 						}
@@ -224,12 +224,100 @@
 			]
 		},
 		{
+			"ID": "20261105154152-l3bqa4t",
+			"Type": "NodeHeading",
+			"HeadingLevel": 3,
+			"Properties": {
+				"id": "20261105154152-l3bqa4t",
+				"updated": "20261106164550"
+			},
+			"Children": [
+				{
+					"Type": "NodeText",
+					"Data": "全局面包屑"
+				}
+			]
+		},
+		{
+			"ID": "20261105154152-9iki5ux",
+			"Type": "NodeParagraph",
+			"Properties": {
+				"id": "20261105154152-9iki5ux",
+				"updated": "20261105154152"
+			},
+			"Children": [
+				{
+					"Type": "NodeText",
+					"Data": "启用 "
+				},
+				{
+					"Type": "NodeTextMark",
+					"TextMarkType": "kbd",
+					"TextMarkTextContent": "设置"
+				},
+				{
+					"Type": "NodeText",
+					"Data": " - "
+				},
+				{
+					"Type": "NodeTextMark",
+					"TextMarkType": "kbd",
+					"TextMarkTextContent": "编辑器"
+				},
+				{
+					"Type": "NodeText",
+					"Data": " - "
+				},
+				{
+					"Type": "NodeTextMark",
+					"TextMarkType": "kbd",
+					"TextMarkTextContent": "行为"
+				},
+				{
+					"Type": "NodeText",
+					"Data": " - "
+				},
+				{
+					"Type": "NodeTextMark",
+					"TextMarkType": "kbd",
+					"TextMarkTextContent": "全局面包屑"
+				},
+				{
+					"Type": "NodeText",
+					"Data": " 后，桌面端编辑器顶部会在当前文档及其块路径前显示笔记本和父文档，合并为一条面包屑。此设置默认关闭。移动端的面包屑菜单会显示相同的层级。开启 "
+				},
+				{
+					"Type": "NodeTextMark",
+					"TextMarkType": "kbd",
+					"TextMarkTextContent": "隐藏面包屑图标"
+				},
+				{
+					"Type": "NodeText",
+					"Data": " 后，桌面端路径栏和移动端面包屑菜单会隐藏有文字的路径项图标。此设置默认关闭，适用于普通和全局面包屑。纯图标项、展开箭头和子菜单里的图标仍会显示。桌面端仍可悬停在隐藏图标的文档项或块项上预览。"
+				}
+			]
+		},
+		{
+			"ID": "20261105154152-gvz6mus",
+			"Type": "NodeParagraph",
+			"Properties": {
+				"id": "20261105154152-gvz6mus",
+				"updated": "20261106164550"
+			},
+			"Children": [
+				{
+					"Type": "NodeText",
+					"Data": "桌面端点击父文档可打开该文档，通过笔记本或父文档旁的箭头可选择子文档。移动端点击父文档会显示子文档，选择「打开」可打开父文档本身；没有子文档的文档会直接打开。现有的块导航方式保持不变。笔记本和文档条目会显示其已有的表情或自定义图标，子文档菜单中的条目也是如此。未设置图标或图标无效时使用默认图标。"
+				}
+			]
+		},
+		{
 			"ID": "20210104090757-xwom8ia",
 			"Type": "NodeHeading",
 			"HeadingLevel": 2,
 			"Properties": {
 				"id": "20210104090757-xwom8ia",
-				"updated": "20250115164127"
+				"updated": "20261024160716"
 			},
 			"Children": [
 				{
@@ -261,21 +349,30 @@
 			"Type": "NodeParagraph",
 			"Properties": {
 				"id": "20210428225151-3kj13k3",
-				"updated": "20250115164127"
+				"updated": "20261024160716"
 			},
 			"Children": [
 				{
 					"Type": "NodeText",
-					"Data": "按住 "
+					"Data": "点击节点可打开对应内容块；按住 "
 				},
 				{
 					"Type": "NodeTextMark",
-					"TextMarkType": "kbd",
+					"TextMarkType": "code",
 					"TextMarkTextContent": "Ctrl"
 				},
 				{
 					"Type": "NodeText",
-					"Data": "​ 单击节点：跳转到该节点。"
+					"Data": "（macOS 为 "
+				},
+				{
+					"Type": "NodeTextMark",
+					"TextMarkType": "code",
+					"TextMarkTextContent": "Command"
+				},
+				{
+					"Type": "NodeText",
+					"Data": "）点击可打开浮窗预览。"
 				}
 			]
 		},
@@ -285,7 +382,7 @@
 			"HeadingLevel": 2,
 			"Properties": {
 				"id": "20200920194146-psjundj",
-				"updated": "20260810212846"
+				"updated": "20261030083650"
 			},
 			"Children": [
 				{
@@ -345,7 +442,7 @@
 			"HeadingLevel": 3,
 			"Properties": {
 				"id": "20210106201308-l8nlq6w",
-				"updated": "20260810212846"
+				"updated": "20260820190627"
 			},
 			"Children": [
 				{
@@ -370,7 +467,7 @@
 			},
 			"Properties": {
 				"id": "20210104090757-g5onw59",
-				"updated": "20260810212846"
+				"updated": "20260820190627"
 			},
 			"Children": [
 				{
@@ -418,7 +515,7 @@
 					},
 					"Properties": {
 						"id": "20210104090757-91fwrlj",
-						"updated": "20260809232000"
+						"updated": "20260820190627"
 					},
 					"Children": [
 						{
@@ -426,16 +523,87 @@
 							"Type": "NodeParagraph",
 							"Properties": {
 								"id": "20210205172718-s191x9n",
-								"updated": "20260809232000"
+								"updated": "20260820190627"
 							},
 							"Children": [
 								{
 									"Type": "NodeText",
-									"Data": "单击来源文档可展开上下文，再单击上下文中的引用块进行跳转"
+									"Data": "点击来源文档可展开上下文，再点击上下文中的引用块进行跳转"
 								}
 							]
 						}
 					]
+				}
+			]
+		},
+		{
+			"ID": "20260909204559-ycki0id",
+			"Type": "NodeHeading",
+			"Properties": {
+				"id": "20260909204559-ycki0id",
+				"updated": "20260909204559"
+			},
+			"Children": [
+				{
+					"Type": "NodeText",
+					"Data": "筛选与折叠"
+				}
+			],
+			"HeadingLevel": 3
+		},
+		{
+			"ID": "20260909204559-jqwxd2l",
+			"Type": "NodeParagraph",
+			"Properties": {
+				"id": "20260909204559-jqwxd2l",
+				"updated": "20260909204559"
+			},
+			"Children": [
+				{
+					"Type": "NodeText",
+					"Data": "在底部反链或侧栏反链中，打开 "
+				},
+				{
+					"Type": "NodeTextMark",
+					"TextMarkType": "kbd",
+					"TextMarkTextContent": "筛选反链来源"
+				},
+				{
+					"Type": "NodeText",
+					"Data": "，可以筛选来源或按块类型折叠条目。这两类设置的保存方式不同。"
+				}
+			]
+		},
+		{
+			"ID": "20260909204559-glui8h0",
+			"Type": "NodeParagraph",
+			"Properties": {
+				"id": "20260909204559-glui8h0",
+				"updated": "20260909204559"
+			},
+			"Children": [
+				{
+					"Type": "NodeText",
+					"Data": "日记、笔记本、排除当前文档反链和排除引用属于临时筛选，只在当前面板中生效，不会持久保存，也不会在底部反链与侧栏反链之间同步。"
+				}
+			]
+		},
+		{
+			"ID": "20260909204559-e7i9ulj",
+			"Type": "NodeParagraph",
+			"Properties": {
+				"id": "20260909204559-e7i9ulj",
+				"updated": "20260909204559"
+			},
+			"Children": [
+				{
+					"Type": "NodeTextMark",
+					"TextMarkType": "kbd",
+					"TextMarkTextContent": "按块类型折叠"
+				},
+				{
+					"Type": "NodeText",
+					"Data": " 的设置会被记住。例如，在文档 A 的底部反链中设置折叠列表块，重新打开后仍会保留，文档 B 不受影响。同一文档的底部反链和侧栏反链分别记忆。查看某个内容块的反链时，也会单独记忆其折叠设置。"
 				}
 			]
 		},
@@ -445,7 +613,7 @@
 			"HeadingLevel": 3,
 			"Properties": {
 				"id": "20210106201736-oyu11fw",
-				"updated": "20260803163440"
+				"updated": "20261030083650"
 			},
 			"Children": [
 				{
@@ -463,7 +631,7 @@
 			"Type": "NodeParagraph",
 			"Properties": {
 				"id": "20210106201743-z1iz0ce",
-				"updated": "20260803163440"
+				"updated": "20261030083650"
 			},
 			"Children": [
 				{
@@ -477,7 +645,7 @@
 				},
 				{
 					"Type": "NodeText",
-					"Data": "​ - "
+					"Data": " - "
 				},
 				{
 					"Type": "NodeTextMark",
@@ -486,7 +654,7 @@
 				},
 				{
 					"Type": "NodeText",
-					"Data": "​ - "
+					"Data": " - "
 				},
 				{
 					"Type": "NodeTextMark",
@@ -495,7 +663,7 @@
 				},
 				{
 					"Type": "NodeText",
-					"Data": " ​ 中设置搜索范围），搜索结果为包含这些关键字的内容块。"
+					"Data": " 中选择关键词来源），搜索结果为包含这些关键字的内容块。"
 				}
 			]
 		},
@@ -504,7 +672,7 @@
 			"Type": "NodeParagraph",
 			"Properties": {
 				"id": "20221026221105-dyj8l8n",
-				"updated": "20221026222004"
+				"updated": "20261030083650"
 			},
 			"Children": [
 				{
@@ -518,18 +686,7 @@
 				},
 				{
 					"Type": "NodeText",
-					"Data": "​：提及搜索仅会在普通文本中搜索，不会在粗体、斜体等行级元素和代码块、图表等块级元素中搜索，这一点和"
-				},
-				{
-					"Type": "NodeTextMark",
-					"TextMarkType": "block-ref",
-					"TextMarkBlockRefID": "20211010211708-0qn8cpl",
-					"TextMarkBlockRefSubtype": "s",
-					"TextMarkTextContent": "虚拟引用探测规则"
-				},
-				{
-					"Type": "NodeText",
-					"Data": "是相同的。"
+					"Data": "​：提及会匹配正文，以及其他文档的标题、文档命名和别名；文档命中以标题预览展示，当前文档自身不参与。标题与正文的匹配规则一致：加粗、斜体和超链接文字可参与，行内代码、公式、代码块、图表和引用锚文本不参与。命名、别名是否参与匹配，遵循已启用的块级属性搜索选项；反链提及选项用于选择关键词来源。"
 				}
 			]
 		}

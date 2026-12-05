@@ -1,18 +1,6 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package model
 
@@ -146,6 +134,47 @@ func newHeadingLevelTestNode(id string, level int) *ast.Node {
 	heading := &ast.Node{Type: ast.NodeHeading, ID: id, HeadingLevel: level}
 	heading.AppendChild(&ast.Node{Type: ast.NodeText, Tokens: []byte(id)})
 	return heading
+}
+
+func TestDocHeadingLevelConversionMatchesOriginalLevelAcrossContainers(t *testing.T) {
+	root := &ast.Node{Type: ast.NodeDocument, ID: "document"}
+	first := newHeadingLevelTestNode("first", 3)
+	child := newHeadingLevelTestNode("child", 4)
+	nested := newHeadingLevelTestNode("nested", 3)
+	quote := &ast.Node{Type: ast.NodeBlockquote}
+	root.AppendChild(first)
+	root.AppendChild(child)
+	root.AppendChild(quote)
+	quote.AppendChild(nested)
+	first.SetIALAttr("custom-test", "preserved")
+	treenode.SetSelfFolded(first, true)
+
+	headings, counts := collectDocHeadingLevelNodes(root, 3)
+	assertHeadingLevelNodeIDs(t, headings, first.ID, nested.ID)
+	if counts != [6]int{0, 0, 2, 1, 0, 0} {
+		t.Fatalf("unexpected heading counts: %v", counts)
+	}
+	tx := buildDocHeadingLevelTransaction(headings, 1, root.ID)
+	if len(tx.DoOperations) != 2 || len(tx.UndoOperations) != 2 || child.HeadingLevel != 4 {
+		t.Fatal("conversion must update only matching headings")
+	}
+	if !treenode.IsSelfFolded(first) || first.IALAttr("custom-test") != "preserved" || nested.Parent != quote {
+		t.Fatal("conversion must preserve folds, attributes and containers")
+	}
+	for i, id := range []string{first.ID, nested.ID} {
+		for _, operations := range [][]*Operation{tx.DoOperations, tx.UndoOperations} {
+			if operations[i].ID != id || operations[i].Action != "update" || operations[i].Context["headingBatchRootID"] != root.ID {
+				t.Fatal("conversion and undo must preserve block identity and document context")
+			}
+		}
+		if !strings.Contains(tx.DoOperations[i].Data.(string), `data-subtype="h4"`) ||
+			!strings.Contains(tx.UndoOperations[i].Data.(string), `data-subtype="h3"`) {
+			t.Fatal("undo must restore the original heading level")
+		}
+	}
+	if headings, counts := collectDocHeadingLevelNodes(root, 6); len(headings) != 0 || counts[3] != 3 {
+		t.Fatal("an absent source level must match no headings")
+	}
 }
 
 func assertHeadingLevelNodeIDs(t *testing.T, nodes []*ast.Node, expected ...string) {

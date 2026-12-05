@@ -6,7 +6,7 @@ import {hasClosestByClassName} from "../../util/hasClosest";
 import {Constants} from "../../../constants";
 import {upDownHint} from "../../../util/upDownHint";
 import {clearSelect} from "../../util/clear";
-import {getAVSelectedItems} from "./virtualScroll";
+import {ensureAVTableAdjacentRow, getAVSelectedItems} from "./virtualScroll";
 import {createAttributeViewItemDocs} from "./newItemTemplate";
 import {
     moveAVCellRange,
@@ -17,12 +17,25 @@ import {
 } from "./rangeSelect";
 import {getAVCellSelection, getAVItemSelection} from "./selectionState";
 import {isMobile} from "../../../util/functions";
+import {getAVVerticalNavigationAction} from "./verticalNavigation";
+import {prepareAVColumnWindow} from "./columnWindow";
+import {openAVRangeInput, selectsNextAVCellOnEnter} from "./continuousInput";
 
-export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyle: IProtyle) => {
+export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyle: IProtyle,
+                          leaveVerticalRegion: (direction: "up" | "down") => boolean) => {
     if (!nodeElement.classList.contains("av") || !window.siyuan.menus.menu.element.classList.contains("fn__none")) {
         return false;
     }
-    if (event.isComposing) {
+    if (event.isComposing || event.keyCode === 229 || event.key === "Process" || event.key === "Dead") {
+        return true;
+    }
+    prepareAVColumnWindow(nodeElement);
+    const treeControl = (event.target as Element)?.closest<HTMLElement>('[data-type="av-sub-items-toggle"], [data-type="av-sub-items-more"], [data-type="av-sub-items-root-page"]');
+    if (treeControl) {
+        if (event.key === "Enter" || event.key === " ") {
+            treeControl.click();
+            event.preventDefault();
+        }
         return true;
     }
     // 避免浏览器默认快捷键
@@ -30,8 +43,8 @@ export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyl
         event.preventDefault();
         return true;
     }
-    const isNewNameFile = matchHotKey(window.siyuan.config.keymap.editor.general.newNameFile.custom, event);
-    const isNewNameSettingFile = matchHotKey(window.siyuan.config.keymap.editor.general.newNameSettingFile.custom, event);
+    const isNewNameFile = matchHotKey(window.siyuan.config.keymap.editor.general.newNameFile, event);
+    const isNewNameSettingFile = matchHotKey(window.siyuan.config.keymap.editor.general.newNameSettingFile, event);
     if (isNewNameFile || isNewNameSettingFile) {
         if (event.repeat) {
             event.preventDefault();
@@ -63,10 +76,20 @@ export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyl
         return true;
     }
     const cellSelection = getAVCellSelection(nodeElement);
+    if (event.key === "Enter" && cellSelection?.cells.length > 1 &&
+        !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
+        openAVRangeInput(protyle, nodeElement, cell => {
+            if (!event.repeat) popTextCell(protyle, [cell]);
+        })) {
+        event.preventDefault();
+        event.stopPropagation();
+        return true;
+    }
+    const cellFocus = cellSelection?.input || cellSelection?.focus;
     const selectCellElement = (cellSelection ?
         nodeElement.querySelector(
-            `.av__body[data-group-id="${cellSelection.focus.groupID}"] ` +
-            `.av__row[data-id="${cellSelection.focus.rowID}"] .av__cell[data-col-id="${cellSelection.focus.colID}"]`) :
+            `.av__body[data-group-id="${cellFocus.groupID}"] ` +
+            `.av__row[data-id="${cellFocus.rowID}"] .av__cell[data-col-id="${cellFocus.colID}"]`) :
         nodeElement.querySelector(".av__cell--select")) as HTMLElement;
     if (!selectCellElement && cellSelection && event.key === "Escape") {
         clearSelect(["cell"], nodeElement);
@@ -120,7 +143,9 @@ export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyl
             return true;
         }
         if (event.key === "Enter") {
-            popTextCell(protyle, [selectCellElement]);
+            if (!event.repeat || !selectsNextAVCellOnEnter(selectCellElement.dataset.dtype)) {
+                popTextCell(protyle, [selectCellElement]);
+            }
             event.preventDefault();
             return true;
         }
@@ -144,7 +169,8 @@ export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyl
         }
         let newCellElement;
         if (event.key === "ArrowLeft" || matchHotKey("⇧⇥", event)) {
-            const previousRowElement = rowElement.previousElementSibling;
+            const previousRowElement = ensureAVTableAdjacentRow(rowElement, "previous") ||
+                rowElement.previousElementSibling;
             if (selectCellElement.previousElementSibling && !selectCellElement.previousElementSibling.classList.contains("av__firstcol")) {
                 if (selectCellElement.previousElementSibling.classList.contains("av__colsticky")) {
                     newCellElement = selectCellElement.previousElementSibling.lastElementChild;
@@ -160,8 +186,10 @@ export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyl
                 newCellElement = previousCellElements[previousCellElements.length - 1];
             }
             if (newCellElement) {
-                clearSelect(["cell"], nodeElement);
-                newCellElement.classList.add("av__cell--select");
+                if (!setAVCellAnchor(nodeElement, newCellElement as HTMLElement)) {
+                    event.preventDefault();
+                    return true;
+                }
                 addDragFill(newCellElement);
                 cellScrollIntoView(nodeElement, newCellElement, false);
             }
@@ -169,7 +197,7 @@ export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyl
             return true;
         }
         if (event.key === "ArrowRight" || matchHotKey("⇥", event)) {
-            const nextRowElement = rowElement.nextElementSibling;
+            const nextRowElement = ensureAVTableAdjacentRow(rowElement, "next") || rowElement.nextElementSibling;
             if (selectCellElement.nextElementSibling && selectCellElement.nextElementSibling.classList.contains("av__cell")) {
                 newCellElement = selectCellElement.nextElementSibling;
             } else if (!selectCellElement.nextElementSibling && selectCellElement.parentElement.nextElementSibling) {
@@ -179,8 +207,10 @@ export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyl
                 newCellElement = nextRowElement.querySelector(".av__cell");
             }
             if (newCellElement) {
-                clearSelect(["cell"], nodeElement);
-                newCellElement.classList.add("av__cell--select");
+                if (!setAVCellAnchor(nodeElement, newCellElement as HTMLElement)) {
+                    event.preventDefault();
+                    return true;
+                }
                 addDragFill(newCellElement);
                 cellScrollIntoView(nodeElement, newCellElement, false);
             } else if (event.key !== "ArrowRight") {
@@ -197,29 +227,38 @@ export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyl
             return true;
         }
         if (event.key === "ArrowUp") {
-            const previousRowElement = rowElement.previousElementSibling;
+            const previousRowElement = ensureAVTableAdjacentRow(rowElement, "previous") ||
+                rowElement.previousElementSibling;
             if (previousRowElement && !previousRowElement.classList.contains("av__row--header")) {
                 newCellElement = previousRowElement.querySelector(`.av__cell[data-col-id="${selectCellElement.dataset.colId}"]`);
             }
-            if (newCellElement) {
-                clearSelect(["cell"], nodeElement);
-                newCellElement.classList.add("av__cell--select");
+            if (getAVVerticalNavigationAction(!!newCellElement) === "move") {
+                if (!setAVCellAnchor(nodeElement, newCellElement as HTMLElement)) {
+                    event.preventDefault();
+                    return true;
+                }
                 addDragFill(newCellElement);
                 cellScrollIntoView(nodeElement, newCellElement);
+            } else if (leaveVerticalRegion("up")) {
+                clearSelect(["cell"], nodeElement);
             }
             event.preventDefault();
             return true;
         }
         if (event.key === "ArrowDown") {
-            const nextRowElement = rowElement.nextElementSibling;
+            const nextRowElement = ensureAVTableAdjacentRow(rowElement, "next") || rowElement.nextElementSibling;
             if (nextRowElement && !nextRowElement.classList.contains("av__row--footer")) {
                 newCellElement = nextRowElement.querySelector(`.av__cell[data-col-id="${selectCellElement.dataset.colId}"]`);
             }
-            if (newCellElement) {
-                clearSelect(["cell"], nodeElement);
-                newCellElement.classList.add("av__cell--select");
+            if (getAVVerticalNavigationAction(!!newCellElement) === "move") {
+                if (!setAVCellAnchor(nodeElement, newCellElement as HTMLElement)) {
+                    event.preventDefault();
+                    return true;
+                }
                 addDragFill(newCellElement);
                 cellScrollIntoView(nodeElement, newCellElement);
+            } else if (leaveVerticalRegion("down")) {
+                clearSelect(["cell"], nodeElement);
             }
             event.preventDefault();
             return true;
@@ -269,7 +308,7 @@ export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyl
         }
     }
     if (selectRowElements.length > 0) {
-        if (matchHotKey("⌘/", event)) {
+        if (matchHotKey(window.siyuan.config.keymap.general.openContextMenu, event)) {
             event.stopPropagation();
             event.preventDefault();
             avContextmenu(protyle, selectRowElements[0] as HTMLElement, {
@@ -315,27 +354,33 @@ export const avKeydown = (event: KeyboardEvent, nodeElement: HTMLElement, protyl
             return true;
         }
         if (event.key === "ArrowUp") {
-            const previousRowElement = selectRowElements[0].previousElementSibling as HTMLElement;
-            clearSelect(["row", "galleryItem"], nodeElement);
-            if (previousRowElement?.matches(".av__row[data-id], .av__gallery-item[data-id]")) {
+            const currentRowElement = selectRowElements[0] as HTMLElement;
+            const previousRowElement = ensureAVTableAdjacentRow(currentRowElement, "previous") ||
+                currentRowElement.previousElementSibling as HTMLElement;
+            const hasPreviousItem = previousRowElement?.matches(".av__row[data-id], .av__gallery-item[data-id]");
+            if (getAVVerticalNavigationAction(!!hasPreviousItem) === "move") {
+                clearSelect(["row", "galleryItem"], nodeElement);
                 setAVItemAnchor(nodeElement, previousRowElement as HTMLElement);
                 selectAVItemRange(nodeElement, previousRowElement);
                 cellScrollIntoView(nodeElement, previousRowElement);
-            } else {
-                nodeElement.classList.add("protyle-wysiwyg--select");
+            } else if (leaveVerticalRegion("up")) {
+                clearSelect(["row", "galleryItem"], nodeElement);
             }
             event.preventDefault();
             return true;
         }
         if (event.key === "ArrowDown") {
-            const nextRowElement = selectRowElements[selectRowElements.length - 1].nextElementSibling as HTMLElement;
-            clearSelect(["row", "galleryItem"], nodeElement);
-            if (nextRowElement?.matches(".av__row[data-id], .av__gallery-item[data-id]")) {
+            const currentRowElement = selectRowElements[selectRowElements.length - 1] as HTMLElement;
+            const nextRowElement = ensureAVTableAdjacentRow(currentRowElement, "next") ||
+                currentRowElement.nextElementSibling as HTMLElement;
+            const hasNextItem = nextRowElement?.matches(".av__row[data-id], .av__gallery-item[data-id]");
+            if (getAVVerticalNavigationAction(!!hasNextItem) === "move") {
+                clearSelect(["row", "galleryItem"], nodeElement);
                 setAVItemAnchor(nodeElement, nextRowElement as HTMLElement);
                 selectAVItemRange(nodeElement, nextRowElement);
                 cellScrollIntoView(nodeElement, nextRowElement);
-            } else {
-                nodeElement.classList.add("protyle-wysiwyg--select");
+            } else if (leaveVerticalRegion("down")) {
+                clearSelect(["row", "galleryItem"], nodeElement);
             }
             event.preventDefault();
             return true;

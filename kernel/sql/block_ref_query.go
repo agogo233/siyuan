@@ -1,24 +1,14 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package sql
 
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -26,6 +16,7 @@ import (
 	"github.com/88250/lute/parse"
 	"github.com/emirpasic/gods/sets/hashset"
 	"github.com/siyuan-note/logging"
+	"github.com/siyuan-note/siyuan/kernel/av"
 	"github.com/siyuan-note/siyuan/kernel/search"
 )
 
@@ -104,36 +95,14 @@ func queryRefTexts(refSearchIgnoreLines []string, boxIDs ...string) (ret []strin
 	return
 }
 
-func QueryRefCount(defIDs []string) (ret map[string]int) {
-	ret = map[string]int{}
-	ids := strings.Join(defIDs, "','")
-	ids = "('" + ids + "')"
-	rows, err := query("SELECT def_block_id, COUNT(*) AS ref_cnt FROM refs WHERE def_block_id IN " + ids + " GROUP BY def_block_id")
-	if err != nil {
-		logging.LogErrorf("sql query failed: %s", err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		var cnt int
-		if err = rows.Scan(&id, &cnt); err != nil {
-			logging.LogErrorf("query scan field failed: %s", err)
-			return
-		}
-		ret[id] = cnt
-	}
-	return
-}
-
 // ExistRefByDefIDsInBox 检查指定笔记本索引中是否存在来自删除集合外部的引用。
 func ExistRefByDefIDsInBox(defIDs, defRootIDs, excludeBlockIDs, excludeRootIDs []string, boxID string) (ret bool, err error) {
 	const batchSize = 900
 
-	defIDs = filterNonEmptyRefCheckIDs(defIDs)
-	defRootIDs = filterNonEmptyRefCheckIDs(defRootIDs)
-	excludeBlockIDs = filterNonEmptyRefCheckIDs(excludeBlockIDs)
-	excludeRootIDs = filterNonEmptyRefCheckIDs(excludeRootIDs)
+	defIDs = FilterNonEmptyRefCheckIDs(defIDs)
+	defRootIDs = FilterNonEmptyRefCheckIDs(defRootIDs)
+	excludeBlockIDs = FilterNonEmptyRefCheckIDs(excludeBlockIDs)
+	excludeRootIDs = FilterNonEmptyRefCheckIDs(excludeRootIDs)
 	excludeBlockIDSet := map[string]struct{}{}
 	for _, id := range excludeBlockIDs {
 		excludeBlockIDSet[id] = struct{}{}
@@ -144,10 +113,7 @@ func ExistRefByDefIDsInBox(defIDs, defRootIDs, excludeBlockIDs, excludeRootIDs [
 	}
 	exist := func(column string, ids []string) (bool, error) {
 		for start := 0; start < len(ids); start += batchSize {
-			end := start + batchSize
-			if len(ids) < end {
-				end = len(ids)
-			}
+			end := min(len(ids), start+batchSize)
 			batch := ids[start:end]
 			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
 			args := make([]any, 0, len(batch))
@@ -213,22 +179,20 @@ func ExistRefByDefIDs(defIDs, defRootIDs, excludeBlockIDs, excludeRootIDs []stri
 func QueryBoundBlockAVIDsInBox(blockIDs, rootIDs []string, boxID string) (ret map[string][]string, err error) {
 	const batchSize = 900
 
-	blockIDs = filterNonEmptyRefCheckIDs(blockIDs)
-	rootIDs = filterNonEmptyRefCheckIDs(rootIDs)
+	blockIDs = FilterNonEmptyRefCheckIDs(blockIDs)
+	rootIDs = FilterNonEmptyRefCheckIDs(rootIDs)
 	ret = map[string][]string{}
 	queryByColumn := func(column string, ids []string) error {
 		for start := 0; start < len(ids); start += batchSize {
-			end := start + batchSize
-			if len(ids) < end {
-				end = len(ids)
-			}
+			end := min(len(ids), start+batchSize)
 			batch := ids[start:end]
 			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
 			args := make([]any, 0, len(batch))
 			for _, id := range batch {
 				args = append(args, id)
 			}
-			rows, queryErr := queryForBox(boxID, "SELECT id, ial FROM blocks WHERE "+column+" IN ("+placeholders+") AND instr(ial, 'custom-avs=') > 0", args...)
+			args = append(args, av.NodeAttrNameAvs+"=")
+			rows, queryErr := queryForBox(boxID, "SELECT id, ial FROM blocks WHERE "+column+" IN ("+placeholders+") AND instr(ial, ?) > 0", args...)
 			if nil != queryErr {
 				return queryErr
 			}
@@ -244,7 +208,7 @@ func QueryBoundBlockAVIDsInBox(blockIDs, rootIDs []string, boxID string) (ret ma
 				ialContent = strings.TrimPrefix(ialContent, "{:")
 				ialContent = strings.TrimSuffix(ialContent, "}")
 				for _, kv := range parse.Tokens2IAL([]byte(ialContent)) {
-					if 2 > len(kv) || "custom-avs" != kv[0] {
+					if 2 > len(kv) || av.NodeAttrNameAvs != kv[0] {
 						continue
 					}
 					for avID := range strings.SplitSeq(kv[1], ",") {
@@ -273,7 +237,9 @@ func QueryBoundBlockAVIDsInBox(blockIDs, rootIDs []string, boxID string) (ret ma
 	return
 }
 
-func filterNonEmptyRefCheckIDs(ids []string) (ret []string) {
+// FilterNonEmptyRefCheckIDs 去空格、去空串并去重，保留首次出现的顺序。
+// 供引用校验的多个入参列表共用，避免调用方各自实现一份。
+func FilterNonEmptyRefCheckIDs(ids []string) (ret []string) {
 	seen := map[string]struct{}{}
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
@@ -313,26 +279,6 @@ func QueryBoundBlockAVIDs(blockIDs, rootIDs []string) (ret map[string][]string, 
 		if err = merge(boxID); nil != err {
 			return
 		}
-	}
-	return
-}
-
-func QueryRootChildrenRefCount(defRootID string) (ret map[string]int) {
-	ret = map[string]int{}
-	rows, err := query("SELECT def_block_id, COUNT(*) AS ref_cnt FROM refs WHERE def_block_root_id = ? GROUP BY def_block_id", defRootID)
-	if err != nil {
-		logging.LogErrorf("sql query failed: %s", err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		var cnt int
-		if err = rows.Scan(&id, &cnt); err != nil {
-			logging.LogErrorf("query scan field failed: %s", err)
-			return
-		}
-		ret[id] = cnt
 	}
 	return
 }
@@ -465,21 +411,84 @@ func getRefText(defBlockID string) string {
 	return block.Content
 }
 
-func QueryBlockDefIDsByRefText(refText string) (ret []string) {
-	ret = queryDefIDsByDefText(refText)
-	ret = append(ret, queryDefIDsByNameAliasAndDocTitle(refText)...)
-	ret = gulu.Str.RemoveDuplicatedElem(ret)
+func QueryBlockDefIDsByRefTextInBox(refText, boxID string, accessible func(string, string) bool) (ret []string) {
+	ret = queryDefIDsByDefText(refText, boxID, accessible)
+	ret = append(ret, queryDefIDsByNameAliasAndDocTitle(refText, boxID, accessible)...)
+	return gulu.Str.RemoveDuplicatedElem(ret)
+}
+
+// FilterVirtualRefKeywordsByAccess 批量校验文档中的候选关键字，避免逐个扫描引用与块索引。
+func FilterVirtualRefKeywordsByAccess(keywords []string, boxID string, accessible func(string, string) bool) (ret []string) {
+	if len(keywords) == 0 {
+		return
+	}
+	values, err := json.Marshal(keywords)
+	if err != nil {
+		return
+	}
+	collation := "NOCASE"
+	if caseSensitive.Load() {
+		collation = "BINARY"
+	}
+	stmt := fmt.Sprintf(`
+WITH keywords AS MATERIALIZED (SELECT value AS text FROM json_each(?))
+SELECT k.text, r.def_block_id, r.block_id, r.box
+FROM refs r JOIN keywords k ON r.content COLLATE %[1]s = k.text
+UNION ALL
+SELECT k.text, b.id, b.id, b.box
+FROM blocks b JOIN keywords k ON b.name COLLATE %[1]s = k.text
+UNION ALL
+SELECT k.text, b.id, b.id, b.box
+FROM blocks b JOIN keywords k ON b.content COLLATE %[1]s = k.text
+WHERE b.type = 'd'
+UNION ALL
+SELECT k.text, b.id, b.id, b.box
+FROM blocks b
+JOIN json_each('[' || replace(json_quote(b.alias), ',', '","') || ']') a
+JOIN keywords k ON a.value COLLATE %[1]s = k.text
+WHERE b.alias <> ''
+`, collation)
+	rows, err := queryForBox(boxID, stmt, string(values))
+	if err != nil {
+		logging.LogErrorf("query virtual reference candidates failed: %s", err)
+		return
+	}
+	defer rows.Close()
+	allowed := map[string]bool{}
+	for rows.Next() {
+		var keyword, targetID, sourceID, sourceBox string
+		if err = rows.Scan(&keyword, &targetID, &sourceID, &sourceBox); err != nil {
+			logging.LogErrorf("scan virtual reference candidate failed: %s", err)
+			return
+		}
+		if !allowed[keyword] && sourceBox != "" && accessible(sourceID, sourceBox) && accessible(targetID, boxID) {
+			allowed[keyword] = true
+		}
+	}
+	if err = rows.Err(); err != nil {
+		logging.LogErrorf("read virtual reference candidates failed: %s", err)
+		return
+	}
+	for _, keyword := range keywords {
+		if allowed[keyword] {
+			ret = append(ret, keyword)
+		}
+	}
 	return
 }
 
-func QueryBlockDefIDsByRefTextInBox(refText, boxID string) (ret []string) {
-	var q, arg string
-	if caseSensitive {
-		q = "SELECT DISTINCT(def_block_id) FROM refs WHERE content = ?"
-		arg = refText
+func queryDefIDsByDefText(keyword, boxID string, accessible func(string, string) bool) (ret []string) {
+	columns := "def_block_id"
+	if accessible != nil {
+		columns += ", block_id, box"
+	}
+	q := "SELECT DISTINCT " + columns + " FROM refs WHERE content"
+	arg := keyword
+	if caseSensitive.Load() {
+		q += " = ?"
 	} else {
-		q = "SELECT DISTINCT(def_block_id) FROM refs WHERE content LIKE ? ESCAPE '\\'"
-		arg = escapeLikePattern(refText)
+		q += " LIKE ? ESCAPE '\\'"
+		arg = escapeLikePattern(keyword)
 	}
 	rows, err := queryForBox(boxID, q, arg)
 	if err != nil {
@@ -488,79 +497,29 @@ func QueryBlockDefIDsByRefTextInBox(refText, boxID string) (ret []string) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
+		var id, sourceID, sourceBox string
+		if accessible == nil {
+			err = rows.Scan(&id)
+		} else {
+			err = rows.Scan(&id, &sourceID, &sourceBox)
+		}
+		if err != nil {
 			logging.LogErrorf("query scan field failed: %s", err)
 			return
 		}
-		ret = append(ret, id)
-	}
-
-	escaped := escapeLikePattern(refText)
-	aliasArg := "%," + escaped + ",%"
-	var nameCond, docCond, exactArg string
-	if caseSensitive {
-		nameCond = "name = ?"
-		docCond = "content = ?"
-		exactArg = refText
-	} else {
-		nameCond = "name LIKE ? ESCAPE '\\'"
-		docCond = "content LIKE ? ESCAPE '\\'"
-		exactArg = escaped
-	}
-	q = "SELECT id FROM blocks WHERE " + nameCond + " OR (',' || alias || ',') LIKE ? ESCAPE '\\'" +
-		" UNION ALL SELECT id FROM (SELECT id FROM blocks WHERE type = 'd' AND " + docCond + " LIMIT ?)"
-	rows, err = queryForBox(boxID, q, exactArg, aliasArg, exactArg, 32)
-	if err != nil {
-		logging.LogErrorf("sql query failed: %s", err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			logging.LogErrorf("query scan field failed: %s", err)
-			return
-		}
-		ret = append(ret, id)
-	}
-	ret = gulu.Str.RemoveDuplicatedElem(ret)
-	return
-}
-
-func queryDefIDsByDefText(keyword string) (ret []string) {
-	ret = []string{}
-	var q, arg string
-	if caseSensitive {
-		q = "SELECT DISTINCT(def_block_id) FROM refs WHERE content = ?"
-		arg = keyword
-	} else {
-		q = "SELECT DISTINCT(def_block_id) FROM refs WHERE content LIKE ? ESCAPE '\\'"
-		arg = escapeLikePattern(keyword)
-	}
-	rows, err := query(q, arg)
-	if err != nil {
-		logging.LogErrorf("sql query failed: %s", err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			logging.LogErrorf("query scan field failed: %s", err)
-			return
+		if accessible != nil && (sourceBox == "" || !accessible(sourceID, sourceBox) || !accessible(id, boxID)) {
+			continue
 		}
 		ret = append(ret, id)
 	}
 	return
 }
 
-func queryDefIDsByNameAliasAndDocTitle(keyword string) (ret []string) {
-	ret = []string{}
+func queryDefIDsByNameAliasAndDocTitle(keyword, boxID string, accessible func(string, string) bool) (ret []string) {
 	escaped := escapeLikePattern(keyword)
 	aliasArg := "%," + escaped + ",%"
 	var nameCond, docCond, exactArg string
-	if caseSensitive {
+	if caseSensitive.Load() {
 		nameCond = "name = ?"
 		docCond = "content = ?"
 		exactArg = keyword
@@ -569,47 +528,45 @@ func queryDefIDsByNameAliasAndDocTitle(keyword string) (ret []string) {
 		docCond = "content LIKE ? ESCAPE '\\'"
 		exactArg = escaped
 	}
-	// 命名精确匹配；别名按逗号整段匹配（','||alias||',' LIKE '%,kw,%'）；文档标题单独 LIMIT 32
-	// 大小写均跟随 caseSensitive / case_sensitive_like 配置；LIKE 参数转义 %/_/\ 以免通配符改变语义
-	q := "SELECT id FROM blocks WHERE " + nameCond + " OR (',' || alias || ',') LIKE ? ESCAPE '\\'" +
-		" UNION ALL SELECT id FROM (" +
-		"SELECT id FROM blocks WHERE type = 'd' AND " + docCond + " LIMIT ?" +
-		")"
-	rows, err := query(q, exactArg, aliasArg, exactArg, 32)
+
+	const titleLimit = 32
+	limit := titleLimit
+	matchColumns, titleColumns := "id", "id"
+	if accessible != nil {
+		limit = -1
+		matchColumns, titleColumns = "id, box, 0", "id, box, 1"
+	}
+	q := "SELECT " + matchColumns + " FROM blocks WHERE " + nameCond + " OR (',' || alias || ',') LIKE ? ESCAPE '\\'" +
+		" UNION ALL SELECT " + titleColumns + " FROM (" +
+		"SELECT id, box FROM blocks WHERE type = 'd' AND " + docCond + " LIMIT ?)"
+	rows, err := queryForBox(boxID, q, exactArg, aliasArg, exactArg, limit)
 	if err != nil {
 		logging.LogErrorf("sql query failed: %s", err)
 		return
 	}
 	defer rows.Close()
+	titleCount := 0
 	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
+		var id, matchBox string
+		var title bool
+		if accessible == nil {
+			err = rows.Scan(&id)
+		} else {
+			err = rows.Scan(&id, &matchBox, &title)
+		}
+		if err != nil {
 			logging.LogErrorf("query scan field failed: %s", err)
 			return
+		}
+		if accessible != nil && (matchBox == "" || !accessible(id, matchBox)) {
+			continue
 		}
 		ret = append(ret, id)
-	}
-	return
-}
-
-func QueryChildRefDefIDsByRootDefID(rootDefID string) (ret map[string][]string) {
-	ret = map[string][]string{}
-	rows, err := query("SELECT block_id, def_block_id FROM refs WHERE def_block_root_id =  ?", rootDefID)
-	if err != nil {
-		logging.LogErrorf("sql query failed: %s", err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var defID, refID string
-		if err = rows.Scan(&defID, &refID); err != nil {
-			logging.LogErrorf("query scan field failed: %s", err)
-			return
-		}
-		if nil == ret[defID] {
-			ret[defID] = []string{refID}
-		} else {
-			ret[defID] = append(ret[defID], refID)
+		if title {
+			titleCount++
+			if titleLimit == titleCount {
+				break
+			}
 		}
 	}
 	return
@@ -659,34 +616,6 @@ func QueryRefIDsByDefID(defID string, containChildren bool) (refIDs []string) {
 	return
 }
 
-func QueryRefsRecent(onlyDoc bool, typeFilter string, ignoreLines []string) (ret []*Ref) {
-	stmt := "SELECT r.* FROM refs AS r, blocks AS b WHERE b.id = r.def_block_id AND b.type IN " + typeFilter
-	if onlyDoc {
-		stmt = "SELECT r.* FROM refs AS r, blocks AS b WHERE b.id = r.def_block_id AND b.type = 'd'"
-	}
-	if 0 < len(ignoreLines) {
-		// Support ignore search results https://github.com/siyuan-note/siyuan/issues/10089
-		buf := bytes.Buffer{}
-		for _, line := range ignoreLines {
-			buf.WriteString(" AND ")
-			buf.WriteString(line)
-		}
-		stmt += buf.String()
-	}
-	stmt += " GROUP BY r.def_block_id ORDER BY r.id DESC LIMIT 32"
-	rows, err := query(stmt)
-	if err != nil {
-		logging.LogErrorf("sql query failed: %s", err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		ref := scanRefRows(rows)
-		ret = append(ret, ref)
-	}
-	return
-}
-
 func QueryRefsByDefID(defBlockID string, containChildren bool) (ret []*Ref) {
 	var rows *sql.Rows
 	var err error
@@ -714,26 +643,21 @@ const queryRefsByDefIDWithChildren = `WITH RECURSIVE child_ids(id) AS (
 )
 SELECT refs.* FROM refs JOIN child_ids ON refs.def_block_id = child_ids.id`
 
-func QueryRefsByDefIDRefID(defBlockID, refBlockID string) (ret []*Ref) {
-	stmt := "SELECT * FROM refs WHERE def_block_id = ? AND block_id = ?"
-	rows, err := query(stmt, defBlockID, refBlockID)
-	if err != nil {
-		logging.LogErrorf("sql query failed: %s", err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		ref := scanRefRows(rows)
-		ret = append(ret, ref)
-	}
-	return
-}
-
 func DefRefs(condition string, limit int) (ret []map[*Block]*Block) {
 	ret = []map[*Block]*Block{}
 	stmt := "SELECT ref.*, r.block_id || '@' || r.def_block_id AS rel FROM blocks AS ref, refs AS r WHERE ref.id = r.block_id"
 	if "" != condition {
 		stmt += " AND " + condition
+	}
+
+	// 关系图查询条件由用户输入动态拼接，执行前校验单条只读语句，防止注入
+	if err := CheckSingleStatement(stmt); nil != err {
+		logging.LogErrorf("sql query [%s] rejected as non-single statement: %s", stmt, err)
+		return
+	}
+	if err := CheckReadonlyStatement(stmt); nil != err {
+		logging.LogErrorf("sql query [%s] rejected as non-readonly statement: %s", stmt, err)
+		return
 	}
 
 	rows, err := query(stmt)

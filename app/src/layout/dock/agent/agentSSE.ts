@@ -1,3 +1,5 @@
+import type {AIReference} from "../../../types/api";
+import {fetchWithAppId} from "../../../util/fetchWithAppId";
 import {buildAgentConfirmEvent, IToolEffects} from "./agentConfirmEvent";
 
 export type {IToolEffects} from "./agentConfirmEvent";
@@ -34,6 +36,7 @@ export type ISSEResult = {
 } | {
     type: "error";
     message: string;
+    snapshotFailed?: boolean;
 } | {
     type: "interrupted";
     message: string;
@@ -55,6 +58,7 @@ export type ISSEResult = {
 } | {
     type: "question";
     questionID: string;
+    roundID?: string;
     arguments: Record<string, unknown>;
 } | {
     type: "reasoning";
@@ -99,7 +103,7 @@ export class AgentHttpError extends Error {
 export async function fetchAgentSSE(
     message: string,
     language: string,
-    references: Array<{id: string; title: string}>,
+    references: AIReference[],
     onEvent: (event: ISSEResult) => void | Promise<void>,
     onError: (err: Error) => void | Promise<void>,
     signal?: AbortSignal,
@@ -149,7 +153,7 @@ export async function fetchAgentSSE(
         if (typeof contentRevision === "number") { body.contentRevision = contentRevision; }
         if (blockHTML !== undefined) { body.blockHTML = blockHTML; }
 
-        const response = await fetch("/api/ai/agent/chat", {
+        const response = await fetchWithAppId("/api/ai/agent/chat", {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -308,7 +312,7 @@ function buildSSEResult(event: string, data: Record<string, unknown>): ISSEResul
                 result: data.result as string,
             };
         case "error":
-            return {type: "error", message: data.message as string};
+            return {type: "error", message: data.message as string, snapshotFailed: data.snapshotFailed === true};
         case "interrupted":
             return {type: "interrupted", message: data.message as string};
         case "done":
@@ -333,6 +337,7 @@ function buildSSEResult(event: string, data: Record<string, unknown>): ISSEResul
             return {
                 type: "question",
                 questionID: data.questionID as string,
+                roundID: data.roundID as string || undefined,
                 arguments: (data.arguments || {}) as Record<string, unknown>,
             };
         case "reasoning":

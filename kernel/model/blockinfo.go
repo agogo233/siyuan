@@ -1,18 +1,6 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package model
 
@@ -29,6 +17,7 @@ import (
 	"github.com/88250/lute/ast"
 	"github.com/88250/lute/editor"
 	"github.com/88250/lute/parse"
+	"github.com/gin-gonic/gin"
 	"github.com/siyuan-note/logging"
 	"github.com/siyuan-note/siyuan/kernel/av"
 	"github.com/siyuan-note/siyuan/kernel/filesys"
@@ -71,10 +60,15 @@ func GetDocInfoInBox(blockID, boxID string) (ret *BlockInfo, err error) {
 		}
 		return
 	}
+	ret = getDocInfoByTree(blockID, tree)
+	return
+}
 
-	title := tree.Root.IALAttr("title")
+func getDocInfoByTree(blockID string, tree *parse.Tree) (ret *BlockInfo) {
+	boxID := tree.Box
+	title := treenode.ReadDocumentTitle(tree.Root).Text
 	ret = &BlockInfo{ID: blockID, RootID: tree.Root.ID, Name: title}
-	ret.IAL = parse.IAL2Map(tree.Root.KramdownIAL)
+	ret.IAL = filterHandlerIALAttrs(parse.IAL2Map(tree.Root.KramdownIAL))
 	scrollData := ret.IAL["scroll"]
 	if 0 < len(scrollData) {
 		// scroll 属性值在持久化时会被 html.EscapeAttrVal() 进行 HTML 转义（如 " 变为 &quot;），
@@ -86,29 +80,18 @@ func GetDocInfoInBox(blockID, boxID string) (ret *BlockInfo, err error) {
 		if parseErr := gulu.JSON.UnmarshalJSON([]byte(scrollData), &scroll); nil != parseErr {
 			logging.LogWarnf("parse scroll data [%s] failed: %s", scrollData, parseErr)
 			delete(ret.IAL, "scroll")
-		} else {
-			if zoomInId := scroll["zoomInId"]; nil != zoomInId {
-				if !treenode.ExistBlockTreeInBox(zoomInId.(string), boxID) {
-					delete(ret.IAL, "scroll")
-				}
-			} else {
-				if startId := scroll["startId"]; nil != startId {
-					if !treenode.ExistBlockTreeInBox(startId.(string), boxID) {
-						delete(ret.IAL, "scroll")
-					}
-				}
-				if endId := scroll["endId"]; nil != endId {
-					if !treenode.ExistBlockTreeInBox(endId.(string), boxID) {
-						delete(ret.IAL, "scroll")
-					}
-				}
-			}
+		} else if !scrollTargetsExist(scroll, func(id string) bool { return treenode.ExistBlockTreeInBox(id, boxID) }) {
+			delete(ret.IAL, "scroll")
 		}
 	}
 
 	bt := treenode.GetBlockTreeInBox(blockID, boxID)
-	refDefs := queryBlockRefDefsInBox(bt, bt.BoxID)
-	refDefs, _ = buildBacklinkListItemRefsInBox(refDefs, bt.BoxID)
+	refBoxID := boxID
+	if nil != bt {
+		refBoxID = bt.BoxID
+	}
+	refDefs := queryBlockRefDefsInBox(bt, refBoxID)
+	refDefs, _ = buildBacklinkListItemRefsInBox(refDefs, refBoxID, nil)
 	var refIDs []string
 	for _, refDef := range refDefs {
 		refIDs = append(refIDs, refDef.RefID)
@@ -166,6 +149,26 @@ func GetDocInfoInBox(blockID, boxID string) (ret *BlockInfo, err error) {
 	return
 }
 
+// scrollTargetsExist 校验文档 scroll 属性中记录的目标块仍然存在。
+// JSON 解码得到的非字符串值视为无效记录，避免直接断言类型导致 panic。
+func scrollTargetsExist(scroll map[string]any, exist func(string) bool) bool {
+	if zoomInID, ok := scroll["zoomInId"]; ok && nil != zoomInID {
+		id, isStr := zoomInID.(string)
+		return isStr && exist(id)
+	}
+	for _, key := range []string{"startId", "endId"} {
+		value, ok := scroll[key]
+		if !ok || nil == value {
+			continue
+		}
+		id, isStr := value.(string)
+		if !isStr || !exist(id) {
+			return false
+		}
+	}
+	return true
+}
+
 func GetDocsInfo(blockIDs []string, queryRefCount bool, queryAv bool) (rets []*BlockInfo) {
 	FlushTxQueue()
 
@@ -186,9 +189,9 @@ func GetDocsInfo(blockIDs []string, queryRefCount bool, queryAv bool) (rets []*B
 		if nil == tree {
 			continue
 		}
-		title := tree.Root.IALAttr("title")
+		title := treenode.ReadDocumentTitle(tree.Root).Text
 		ret := &BlockInfo{ID: blockID, RootID: tree.Root.ID, Name: title}
-		ret.IAL = parse.IAL2Map(tree.Root.KramdownIAL)
+		ret.IAL = filterHandlerIALAttrs(parse.IAL2Map(tree.Root.KramdownIAL))
 		scrollData := ret.IAL["scroll"]
 		if 0 < len(scrollData) {
 			// scroll 属性值在持久化时会被 html.EscapeAttrVal() 进行 HTML 转义（如 " 变为 &quot;），
@@ -200,23 +203,8 @@ func GetDocsInfo(blockIDs []string, queryRefCount bool, queryAv bool) (rets []*B
 			if parseErr := gulu.JSON.UnmarshalJSON([]byte(scrollData), &scroll); nil != parseErr {
 				logging.LogWarnf("parse scroll data [%s] failed: %s", scrollData, parseErr)
 				delete(ret.IAL, "scroll")
-			} else {
-				if zoomInId := scroll["zoomInId"]; nil != zoomInId {
-					if !treenode.ExistBlockTree(zoomInId.(string)) {
-						delete(ret.IAL, "scroll")
-					}
-				} else {
-					if startId := scroll["startId"]; nil != startId {
-						if !treenode.ExistBlockTree(startId.(string)) {
-							delete(ret.IAL, "scroll")
-						}
-					}
-					if endId := scroll["endId"]; nil != endId {
-						if !treenode.ExistBlockTree(endId.(string)) {
-							delete(ret.IAL, "scroll")
-						}
-					}
-				}
+			} else if !scrollTargetsExist(scroll, treenode.ExistBlockTree) {
+				delete(ret.IAL, "scroll")
 			}
 		}
 		if queryRefCount {
@@ -298,18 +286,6 @@ func GetBlockRefText(id string) string {
 		return ErrBlockNotFound.Error()
 	}
 
-	ast.Walk(node, func(n *ast.Node, entering bool) ast.WalkStatus {
-		if !entering {
-			return ast.WalkContinue
-		}
-
-		if n.IsTextMarkType("inline-memo") {
-			// Block ref anchor text no longer contains contents of inline-level memos https://github.com/siyuan-note/siyuan/issues/9363
-			n.TextMarkInlineMemoContent = ""
-			return ast.WalkContinue
-		}
-		return ast.WalkContinue
-	})
 	return getNodeRefText(node)
 }
 
@@ -320,6 +296,20 @@ func GetDOMText(dom string) (ret string) {
 	return
 }
 
+func GetDOMTextForPublish(c *gin.Context, dom string) string {
+	luteEngine := NewLute()
+	tree := luteEngine.BlockDOM2Tree(dom)
+	node := tree.Root.FirstChild
+	if node != nil && node.Type == ast.NodeAttributeView {
+		if !CheckAttributeViewAccessableByPublishAccess(c, GetPublishAccess(), node.AttributeViewID) {
+			return ""
+		}
+		name, _ := av.GetAttributeViewNameInBox(node.AttributeViewID, "")
+		return strings.TrimSpace(util.EscapeHTML(strings.ReplaceAll(name, "\n", "")))
+	}
+	return renderBlockTextWithoutOCRAssets(node, nil, true)
+}
+
 func getBlockRefText(id string, tree *parse.Tree) (ret string) {
 	node := treenode.GetNodeInTree(tree, id)
 	if nil == node {
@@ -327,7 +317,7 @@ func getBlockRefText(id string, tree *parse.Tree) (ret string) {
 	}
 
 	ret = getNodeRefText(node)
-	ret = maxContent(ret, Conf.Editor.BlockRefDynamicAnchorTextMaxLen)
+	ret = maxContent(ret, Conf.Editor.Load().BlockRefDynamicAnchorTextMaxLen)
 	return
 }
 
@@ -341,7 +331,7 @@ func getNodeRefText(node *ast.Node) string {
 		ret = util.EscapeHTML(ret)
 		return ret
 	}
-	return getNodeRefText0(node, Conf.Editor.BlockRefDynamicAnchorTextMaxLen, true)
+	return getNodeRefText0(node, Conf.Editor.Load().BlockRefDynamicAnchorTextMaxLen, true)
 }
 
 func getNodeAvBlockText(node *ast.Node, avID string) (icon, content string) {
@@ -375,6 +365,44 @@ func getNodeAvBlockText(node *ast.Node, avID string) (icon, content string) {
 	return
 }
 
+func getNodeAvBlockRefSubtype(node *ast.Node, avID string) av.BlockRefSubtype {
+	if nil == node {
+		return av.BlockRefSubtypeDynamic
+	}
+	if "" != avID && "" != node.IALAttr(av.NodeAttrViewStaticText+"-"+avID) {
+		return av.BlockRefSubtypeStatic
+	}
+	return av.BlockRefSubtypeDynamic
+}
+
+// stripInlineMemoContent 返回去掉行级备注文本的节点副本，没有备注时返回原节点。
+func stripInlineMemoContent(node *ast.Node) *ast.Node {
+	if nil == node {
+		return nil
+	}
+
+	hasMemo := false
+	ast.Walk(node, func(n *ast.Node, entering bool) ast.WalkStatus {
+		if entering && n.IsTextMarkType("inline-memo") && "" != n.TextMarkInlineMemoContent {
+			hasMemo = true
+			return ast.WalkStop
+		}
+		return ast.WalkContinue
+	})
+	if !hasMemo {
+		return node
+	}
+
+	clone := cloneRenderNode(node)
+	ast.Walk(clone, func(n *ast.Node, entering bool) ast.WalkStatus {
+		if entering && n.IsTextMarkType("inline-memo") {
+			n.TextMarkInlineMemoContent = ""
+		}
+		return ast.WalkContinue
+	})
+	return clone
+}
+
 func getNodeRefText0(node *ast.Node, maxLen int, removeLineBreak bool) string {
 	switch node.Type {
 	case ast.NodeBlockQueryEmbed:
@@ -387,6 +415,10 @@ func getNodeRefText0(node *ast.Node, maxLen int, removeLineBreak bool) string {
 		return "Video..."
 	case ast.NodeAudio:
 		return "Audio..."
+	case ast.NodeTabItem:
+		if title := treenode.TabTitleParagraph(node); nil != title {
+			return getNodeRefText0(title, maxLen, removeLineBreak)
+		}
 	case ast.NodeAttributeView:
 		ret, _ := av.GetAttributeViewName(node.AttributeViewID)
 		if "" == ret {
@@ -397,6 +429,10 @@ func getNodeRefText0(node *ast.Node, maxLen int, removeLineBreak bool) string {
 
 	if ast.NodeDocument != node.Type && node.IsContainerBlock() {
 		node = treenode.FirstLeafBlock(node)
+	}
+	if nil != node && ast.NodeDocument != node.Type {
+		// 锚文本只保留可见文字，在副本上过滤备注以保留源块内容。
+		node = stripInlineMemoContent(node)
 	}
 	ret := renderBlockText(node, nil, removeLineBreak)
 	if maxLen < utf8.RuneCountInString(ret) {
@@ -410,10 +446,6 @@ type RefDefs struct {
 	DefIDs []string `json:"defIDs"`
 }
 
-func GetBlockRefs(defID string) (refDefs []*RefDefs, originalRefBlockIDs map[string]string) {
-	return GetBlockRefsInBox(defID, "")
-}
-
 // GetBlockRefsInBox 获取指定笔记本内的块引用关系。空 box 不回退搜索加密笔记本。
 func GetBlockRefsInBox(defID, boxID string) (refDefs []*RefDefs, originalRefBlockIDs map[string]string) {
 	refDefs = []*RefDefs{}
@@ -425,7 +457,7 @@ func GetBlockRefsInBox(defID, boxID string) (refDefs []*RefDefs, originalRefBloc
 
 	// 加密笔记本的 refs 在加密 db，用 bt.BoxID 路由
 	refDefs = queryBlockRefDefsInBox(bt, bt.BoxID)
-	refDefs, originalRefBlockIDs = buildBacklinkListItemRefsInBox(refDefs, bt.BoxID)
+	refDefs, originalRefBlockIDs = buildBacklinkListItemRefsInBox(refDefs, bt.BoxID, nil)
 	return
 }
 
@@ -462,24 +494,12 @@ func queryBlockRefDefsInBox(bt *treenode.BlockTree, boxID string) (refDefs []*Re
 	return
 }
 
-func GetBlockRefIDsByFileAnnotationID(id string) []string {
-	return sql.QueryRefIDsByAnnotationID(id)
-}
-
 func GetBlockRefIDsByFileAnnotationIDInBox(id, boxID string) []string {
 	return sql.QueryRefIDsByAnnotationIDInBox(id, boxID)
 }
 
-func GetBlockDefIDsByRefText(refText string) (ret []string) {
-	return GetBlockDefIDsByRefTextInBox(refText, "")
-}
-
-func GetBlockDefIDsByRefTextInBox(refText, boxID string) (ret []string) {
-	if boxID == "" {
-		ret = sql.QueryBlockDefIDsByRefText(refText)
-	} else {
-		ret = sql.QueryBlockDefIDsByRefTextInBox(refText, boxID)
-	}
+func GetBlockDefIDsByRefTextInBox(refText, boxID string, accessible func(string, string) bool) (ret []string) {
+	ret = sql.QueryBlockDefIDsByRefTextInBox(refText, boxID, accessible)
 	sort.Sort(sort.Reverse(sort.StringSlice(ret)))
 	if 1 > len(ret) {
 		ret = []string{}
@@ -588,12 +608,13 @@ func getDocBlocksOrdersInTree(tree *parse.Tree) (ret []string) {
 }
 
 type BlockPath struct {
-	ID          string       `json:"id"`
-	Name        string       `json:"name"`
-	Type        string       `json:"type"`
-	SubType     string       `json:"subType"`
-	Children    []*BlockPath `json:"children"`
-	HasChildren bool         `json:"hasChildren,omitempty"`
+	ID            string       `json:"id"`
+	Name          string       `json:"name"`
+	DocumentTitle string       `json:"documentTitle,omitempty"`
+	Type          string       `json:"type"`
+	SubType       string       `json:"subType"`
+	Children      []*BlockPath `json:"children"`
+	HasChildren   bool         `json:"hasChildren,omitempty"`
 }
 
 type BlockBreadcrumbChildren struct {
@@ -620,10 +641,6 @@ func BuildBlockBreadcrumbInBox(id string, excludeTypes []string, boxID string) (
 
 	ret = buildBlockBreadcrumb(node, excludeTypes, false)
 	return
-}
-
-func GetBlockBreadcrumbChildren(id string, excludeTypes []string, offset, limit int) (ret *BlockBreadcrumbChildren, err error) {
-	return GetBlockBreadcrumbChildrenInBox(id, excludeTypes, offset, limit, "")
 }
 
 func GetBlockBreadcrumbChildrenInBox(id string, excludeTypes []string, offset, limit int, boxID string) (
@@ -737,16 +754,18 @@ func hasBlockBreadcrumbChildren(node *ast.Node) (ret bool) {
 
 func buildBlockBreadcrumbChild(node *ast.Node, excludeTypes []string) (ret *BlockPath) {
 	maxNameLen := 1024
-	fc := treenode.FirstLeafBlock(node)
+	fc := stripInlineMemoContent(treenode.FirstLeafBlock(node))
 	name := node.IALAttr("name")
 	if ast.NodeAttributeView == node.Type {
 		name, _ = av.GetAttributeViewName(node.AttributeViewID)
+	} else if ast.NodeTabItem == node.Type && "" == name {
+		name = getNodeRefText0(node, maxNameLen, true)
 	} else if "" == name {
-		if ast.NodeListItem == node.Type || ast.NodeList == node.Type || ast.NodeSuperBlock == node.Type ||
+		if ast.NodeListItem == node.Type || ast.NodeList == node.Type || ast.NodeMindmapItem == node.Type || ast.NodeMindmap == node.Type || ast.NodeSuperBlock == node.Type ||
 			ast.NodeBlockquote == node.Type || ast.NodeCallout == node.Type {
 			name = gulu.Str.SubStr(renderBlockText(fc, excludeTypes, true), maxNameLen)
 		} else {
-			name = gulu.Str.SubStr(renderBlockText(node, excludeTypes, true), maxNameLen)
+			name = gulu.Str.SubStr(renderBlockText(stripInlineMemoContent(node), excludeTypes, true), maxNameLen)
 		}
 	}
 	if ast.NodeListItem == node.Type && "" == name {
@@ -792,7 +811,7 @@ func buildBlockBreadcrumb(node *ast.Node, excludeTypes []string, isEmbedBlock bo
 			continue
 		}
 		id := parent.ID
-		fc := treenode.FirstLeafBlock(parent)
+		fc := stripInlineMemoContent(treenode.FirstLeafBlock(parent))
 
 		name := parent.IALAttr("name")
 		if ast.NodeDocument == parent.Type {
@@ -803,12 +822,14 @@ func buildBlockBreadcrumb(node *ast.Node, excludeTypes []string, isEmbedBlock bo
 			}
 		} else if ast.NodeAttributeView == parent.Type {
 			name, _ = av.GetAttributeViewName(parent.AttributeViewID)
+		} else if ast.NodeTabItem == parent.Type && "" == name {
+			name = getNodeRefText0(parent, maxNameLen, true)
 		} else {
 			if "" == name {
-				if ast.NodeListItem == parent.Type || ast.NodeList == parent.Type || ast.NodeSuperBlock == parent.Type || ast.NodeBlockquote == parent.Type || ast.NodeCallout == parent.Type {
+				if ast.NodeListItem == parent.Type || ast.NodeList == parent.Type || ast.NodeMindmapItem == parent.Type || ast.NodeMindmap == parent.Type || ast.NodeSuperBlock == parent.Type || ast.NodeBlockquote == parent.Type || ast.NodeCallout == parent.Type {
 					name = gulu.Str.SubStr(renderBlockText(fc, excludeTypes, true), maxNameLen)
 				} else {
-					name = gulu.Str.SubStr(renderBlockText(parent, excludeTypes, true), maxNameLen)
+					name = gulu.Str.SubStr(renderBlockText(stripInlineMemoContent(parent), excludeTypes, true), maxNameLen)
 				}
 			}
 			if ast.NodeHeading == parent.Type {
@@ -817,7 +838,7 @@ func buildBlockBreadcrumb(node *ast.Node, excludeTypes []string, isEmbedBlock bo
 		}
 
 		add := true
-		if ast.NodeList == parent.Type || ast.NodeSuperBlock == parent.Type || ast.NodeBlockquote == parent.Type || ast.NodeCallout == parent.Type {
+		if ast.NodeList == parent.Type || ast.NodeMindmap == parent.Type || ast.NodeSuperBlock == parent.Type || ast.NodeBlockquote == parent.Type || ast.NodeCallout == parent.Type {
 			add = false
 			if parent == node {
 				// https://github.com/siyuan-note/siyuan/issues/13141#issuecomment-2476789553
@@ -854,11 +875,16 @@ func buildBlockBreadcrumb(node *ast.Node, excludeTypes []string, isEmbedBlock bo
 		}
 
 		if add {
+			documentTitle := ""
+			if isEmbedBlock && ast.NodeDocument == parent.Type {
+				documentTitle = util.EscapeHTML(strings.ReplaceAll(treenode.ReadDocumentTitle(parent).Text, editor.Caret, ""))
+			}
 			ret = append([]*BlockPath{{
-				ID:      id,
-				Name:    name,
-				Type:    parent.Type.String(),
-				SubType: treenode.SubTypeAbbr(parent),
+				ID:            id,
+				Name:          name,
+				DocumentTitle: documentTitle,
+				Type:          parent.Type.String(),
+				SubType:       treenode.SubTypeAbbr(parent),
 			}}, ret...)
 		}
 
@@ -885,7 +911,7 @@ func buildBlockBreadcrumb(node *ast.Node, excludeTypes []string, isEmbedBlock bo
 					continue
 				}
 
-				name = gulu.Str.SubStr(renderBlockText(b, excludeTypes, true), maxNameLen)
+				name = gulu.Str.SubStr(renderBlockText(stripInlineMemoContent(b), excludeTypes, true), maxNameLen)
 				name = util.UnescapeHTML(name)
 				name = util.EscapeHTML(name)
 				ret = append([]*BlockPath{{
@@ -902,10 +928,10 @@ func buildBlockBreadcrumb(node *ast.Node, excludeTypes []string, isEmbedBlock bo
 }
 
 func buildBacklinkListItemRefs(refDefs []*RefDefs) (retRefDefs []*RefDefs, originalRefBlockIDs map[string]string) {
-	return buildBacklinkListItemRefsInBox(refDefs, "")
+	return buildBacklinkListItemRefsInBox(refDefs, "", nil)
 }
 
-func buildBacklinkListItemRefsInBox(refDefs []*RefDefs, boxID string) (retRefDefs []*RefDefs, originalRefBlockIDs map[string]string) {
+func buildBacklinkListItemRefsInBox(refDefs []*RefDefs, boxID string, allowParent func(string) bool) (retRefDefs []*RefDefs, originalRefBlockIDs map[string]string) {
 	originalRefBlockIDs = map[string]string{}
 
 	var refIDs []string
@@ -914,7 +940,7 @@ func buildBacklinkListItemRefsInBox(refDefs []*RefDefs, boxID string) (retRefDef
 	}
 	sqlRefBlocks := sql.GetBlocksInBox(refIDs, boxID)
 	refBlocks := fromSQLBlocks(&sqlRefBlocks, "", 12)
-	for _, mapping := range buildBacklinkParentMappings(refBlocks, boxID) {
+	for _, mapping := range buildBacklinkParentMappingsWithAccess(refBlocks, boxID, true, allowParent) {
 		for _, refDef := range refDefs {
 			if mapping.coveredRefIDs[refDef.RefID] {
 				refDef.RefID = mapping.parent.ID

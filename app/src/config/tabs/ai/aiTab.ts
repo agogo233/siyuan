@@ -1,5 +1,5 @@
-import type {SettingTabBuilder} from "../../setting/builder";
 import {confirmDialog} from "../../../dialog/confirmDialog";
+import type {SettingTabBuilder} from "../../setting/builder";
 import {showMessage} from "../../../dialog/message";
 import {fetchPost} from "../../../util/fetch";
 import {
@@ -24,6 +24,20 @@ import {
     getAgentCapabilityKeywords,
     mountAgentCapabilityBlock,
 } from "./aiCapabilityUi";
+import {
+    getBuiltinSkillsBlockKeywords,
+    getUserSkillsBlockKeywords,
+    mountBuiltinSkillsBlock,
+    mountUserSkillsBlock,
+} from "./aiSkillUi";
+import {isAgentStreamingMarkdownEnabled, setAgentStreamingMarkdownEnabled} from "./agentStreamingMarkdown";
+import {openSkillManager} from "../../../ai/skills/manager";
+import {openAgentInstructions} from "./aiInstructions";
+import {genDecisionCardsHtml, mountDecisionCards} from "./aiDecisionUi";
+import {genMcpOAuthHtml, mountMcpOAuth} from "./mcpOAuthUi";
+import {registerAiWebGroup} from "./aiWeb";
+import {registerAiMemoryGroup} from "./aiMemory";
+import {getReasoningEffortOptions} from "../../../ai/reasoningEffort";
 
 const registerAiProvidersGroup = (tab: SettingTabBuilder) => {
     const group = tab.group("providers", window.siyuan.languages.apiProvider);
@@ -38,7 +52,7 @@ const registerAiProvidersGroup = (tab: SettingTabBuilder) => {
 
 const registerAiEditingGroup = (tab: SettingTabBuilder) => {
     const groupId = "editing";
-    const group = tab.group(groupId, window.siyuan.languages.editor);
+    const group = tab.group(groupId, window.siyuan.languages.aiEdit);
 
     group.slot({
         key: "editingModelPicker",
@@ -47,6 +61,10 @@ const registerAiEditingGroup = (tab: SettingTabBuilder) => {
         afterMount: (root) => {
             mountGroupedModelPicker(root, groupId);
         },
+    });
+    group.select("ai.editing.reasoningEffort", {
+        title: window.siyuan.languages.reasoningEffortTooltip,
+        options: getReasoningEffortOptions(window.siyuan.languages),
     });
     group.number("ai.editing.maxCompletionTokens", {
         title: window.siyuan.languages.apiMaxTokens,
@@ -84,6 +102,22 @@ const registerAiAgentGroup = (tab: SettingTabBuilder) => {
         title: window.siyuan.languages.apiMaxTokens,
         desc: window.siyuan.languages.apiMaxTokensTip,
         min: 0,
+    });
+    group.button({
+        id: "aiAgentInstructions",
+        title: window.siyuan.languages.agentInstructions,
+        desc: window.siyuan.languages.agentInstructionsTip,
+        label: window.siyuan.languages.edit,
+        icon: "iconEdit",
+        afterMount: root => {
+            root.querySelector("#aiAgentInstructions")?.addEventListener("click", openAgentInstructions);
+        },
+    });
+    group.switch("agentStreamingMarkdown", {
+        title: window.siyuan.languages.agentStreamingMarkdown,
+        desc: window.siyuan.languages.agentStreamingMarkdownTip,
+        readConfig: isAgentStreamingMarkdownEnabled,
+        save: (value) => setAgentStreamingMarkdownEnabled(value === true),
     });
     group.number("ai.agent.maxToolCallRounds", {
         title: window.siyuan.languages.agentMaxToolCallRounds,
@@ -134,6 +168,25 @@ const registerAiAgentGroup = (tab: SettingTabBuilder) => {
     });
 };
 
+const registerAiDecisionGroup = (tab: SettingTabBuilder) => {
+    const group = tab.group("decision", window.siyuan.languages.decisionModel);
+    const keywords = [window.siyuan.languages.decisionModel, window.siyuan.languages.decisionModelTip,
+        "TypeSafe", "OpenAI", "Decisions", window.siyuan.languages.apiKey,
+        window.siyuan.languages.apiEndpoint, window.siyuan.languages.apiModel,
+        window.siyuan.languages.apiTimeout, window.siyuan.languages.testConnection];
+    group.switch("ai.decision.enabled", {
+        title: window.siyuan.languages.decisionModel,
+        desc: window.siyuan.languages.decisionModelTip,
+        keywords,
+    });
+    group.slot({
+        key: "decisionProviders",
+        keywords,
+        html: genDecisionCardsHtml,
+        afterMount: mountDecisionCards,
+    });
+};
+
 const registerAiImageGenerationGroup = (tab: SettingTabBuilder) => {
     const groupId = "imageGeneration";
     const group = tab.group(groupId, window.siyuan.languages.aiImageGeneration);
@@ -155,6 +208,39 @@ const registerAiImageGenerationGroup = (tab: SettingTabBuilder) => {
     });
 };
 
+const registerAiSkillsGroup = (tab: SettingTabBuilder) => {
+    const group = tab.group("skills", window.siyuan.languages.tokenCatSkills);
+
+    group.button({
+        id: "aiBuiltinSkills",
+        title: window.siyuan.languages.agentBuiltinSkills,
+        desc: window.siyuan.languages.agentBuiltinSkillsTip,
+        label: window.siyuan.languages.config,
+        icon: "iconSettings",
+        keywords: getBuiltinSkillsBlockKeywords(),
+        afterMount: mountBuiltinSkillsBlock,
+    });
+    group.button({
+        id: "aiWorkspaceSkills",
+        title: window.siyuan.languages.agentWorkspaceSkills,
+        desc: window.siyuan.languages.agentWorkspaceSkillsTip,
+        label: window.siyuan.languages.manage,
+        icon: "iconSettings",
+        afterMount: root => {
+            root.querySelector("#aiWorkspaceSkills")?.addEventListener("click", () => openSkillManager(root));
+        },
+    });
+    group.button({
+        id: "aiUserSkills",
+        title: window.siyuan.languages.agentUserSkills,
+        desc: window.siyuan.languages.agentUserSkillsTip,
+        label: window.siyuan.languages.config,
+        icon: "iconSettings",
+        keywords: getUserSkillsBlockKeywords(),
+        afterMount: mountUserSkillsBlock,
+    });
+};
+
 const registerAiMcpGroup = (tab: SettingTabBuilder) => {
     const group = tab.group("mcp", window.siyuan.languages.configGroupMcp);
 
@@ -163,6 +249,13 @@ const registerAiMcpGroup = (tab: SettingTabBuilder) => {
         keywords: getMcpServersBlockKeywords(),
         html: genMcpServersBlockHtml,
         afterMount: mountMcpServersBlock,
+    });
+    tab.group("mcpOAuth", window.siyuan.languages.mcpOAuthServer).slot({
+        key: "mcpOAuthServer",
+        keywords: [window.siyuan.languages.mcpOAuthServer, "OAuth", "ChatGPT",
+            window.siyuan.languages.mcpOAuthPublicURL, window.siyuan.languages.mcpOAuthRegister],
+        html: genMcpOAuthHtml,
+        afterMount: mountMcpOAuth,
     });
 };
 
@@ -174,16 +267,19 @@ const registerAiEmbeddingGroup = (tab: SettingTabBuilder) => {
         desc: window.siyuan.languages.semanticSearchTip,
     });
     group.textBlock("ai.embedding.baseURL", {
+        spellcheck: false,
         title: window.siyuan.languages.apiBaseURL,
         desc: window.siyuan.languages.apiBaseURLEmbeddingTip,
         mode: "input-text",
     });
     group.textBlock("ai.embedding.apiKey", {
+        spellcheck: false,
         title: window.siyuan.languages.apiKey,
         desc: window.siyuan.languages.apiKeyTip,
         mode: "input-password",
     });
     group.textBlock("ai.embedding.name", {
+        spellcheck: false,
         title: window.siyuan.languages.apiModel,
         desc: window.siyuan.languages.apiModelTip,
         mode: "input-text",
@@ -200,6 +296,18 @@ const registerAiEmbeddingGroup = (tab: SettingTabBuilder) => {
         min: 1,
         unit: "s",
     });
+    group.number("ai.embedding.concurrency", {
+        title: window.siyuan.languages.apiConcurrency,
+        desc: window.siyuan.languages.apiConcurrencyTip,
+        min: 1,
+        max: 64,
+    });
+    group.number("ai.embedding.batchSize", {
+        title: window.siyuan.languages.apiBatchSize,
+        desc: window.siyuan.languages.apiBatchSizeTip,
+        min: 1,
+        max: 128,
+    });
 
     // 独立的嵌入索引重建按钮，不与全局重建索引耦合
     group.button({
@@ -210,11 +318,14 @@ const registerAiEmbeddingGroup = (tab: SettingTabBuilder) => {
         icon: "iconRefresh",
         afterMount: (root) => {
             root.querySelector("#rebuildEmbeddingIndex")?.addEventListener("click", () => {
-                confirmDialog(window.siyuan.languages.rebuildEmbeddingIndex,
-                    window.siyuan.languages.rebuildEmbeddingIndexConfirmTip, () => {
-                    fetchPost("/api/ai/reindexEmbedding", {}, () => {
-                        showMessage(window.siyuan.languages.rebuildEmbeddingIndexStarted);
-                    });
+                confirmDialog({
+                    title: window.siyuan.languages.rebuildEmbeddingIndex,
+                    text: window.siyuan.languages.rebuildEmbeddingIndexConfirmTip,
+                    confirm: () => {
+                        fetchPost("/api/ai/reindexEmbedding", {}, () => {
+                            showMessage(window.siyuan.languages.rebuildEmbeddingIndexStarted);
+                        });
+                    },
                 });
             });
         },
@@ -236,17 +347,28 @@ const registerAiRerankGroup = (tab: SettingTabBuilder) => {
         title: window.siyuan.languages.rerankModel,
         desc: window.siyuan.languages.rerankTip,
     });
+    group.select("ai.rerank.requestFormat", {
+        title: window.siyuan.languages.rerankRequestFormat,
+        desc: window.siyuan.languages.rerankRequestFormatTip,
+        options: [
+            {value: "cohere", label: window.siyuan.languages.rerankRequestFormatCohere},
+            {value: "dashscope", label: window.siyuan.languages.rerankRequestFormatDashScope},
+        ],
+    });
     group.textBlock("ai.rerank.endpoint", {
+        spellcheck: false,
         title: window.siyuan.languages.apiEndpoint,
         desc: window.siyuan.languages.apiEndpointRerankTip,
         mode: "input-text",
     });
     group.textBlock("ai.rerank.apiKey", {
+        spellcheck: false,
         title: window.siyuan.languages.apiKey,
         desc: window.siyuan.languages.apiKeyTip,
         mode: "input-password",
     });
     group.textBlock("ai.rerank.name", {
+        spellcheck: false,
         title: window.siyuan.languages.apiModel,
         desc: window.siyuan.languages.apiModelTip,
         mode: "input-text",
@@ -270,9 +392,12 @@ export const registerAiTab = (tab: SettingTabBuilder) => {
     registerAiProvidersGroup(tab);
     registerAiEditingGroup(tab);
     registerAiAgentGroup(tab);
+    registerAiWebGroup(tab);
+    registerAiDecisionGroup(tab);
+    registerAiSkillsGroup(tab);
     registerAiImageGenerationGroup(tab);
     registerAiMcpGroup(tab);
-    // TODO: add skills group?
     registerAiEmbeddingGroup(tab);
     registerAiRerankGroup(tab);
+    registerAiMemoryGroup(tab);
 };

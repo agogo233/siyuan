@@ -1,18 +1,6 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package tools
 
@@ -28,14 +16,15 @@ type CapabilityManifest struct {
 	OwnerID     string                     `json:"ownerId,omitempty"`
 	OwnerName   string                     `json:"ownerName,omitempty"`
 	Runtime     string                     `json:"runtime"`
-	Effects     ToolEffects                `json:"effects,omitempty"`
+	AgentOnly   bool                       `json:"agentOnly,omitempty"`
+	Effects     ToolEffects                `json:"effects"`
 	Available   bool                       `json:"available"`
 	Actions     []CapabilityActionManifest `json:"actions,omitempty"`
 }
 
 type CapabilityActionManifest struct {
 	Name    string      `json:"name"`
-	Effects ToolEffects `json:"effects,omitempty"`
+	Effects ToolEffects `json:"effects"`
 }
 
 // CapabilityIDForTool 返回工具的稳定能力 ID，并为未显式声明 ID 的动态工具构造回退值。
@@ -78,8 +67,9 @@ func ListCapabilityManifests() []CapabilityManifest {
 			OwnerID:     tool.OwnerID,
 			OwnerName:   tool.OwnerName,
 			Runtime:     runtime,
+			AgentOnly:   tool.AgentOnly,
 			Effects:     effects,
-			Available:   true,
+			Available:   tool.IsAvailable(),
 			Actions:     capabilityActionsForTool(tool),
 		})
 	}

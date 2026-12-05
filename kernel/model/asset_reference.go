@@ -1,18 +1,6 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package model
 
@@ -166,7 +154,7 @@ func rewriteTreeAssetReferences(tree *parse.Tree, options assetReferenceRewriteO
 		tree.Root.SetIALAttr("title-img", strings.Replace(titleImg, titleImgPath, rewritten, 1))
 	}
 
-	ast.Walk(tree.Root, func(node *ast.Node, entering bool) ast.WalkStatus {
+	treenode.WalkWithInlineTitles(tree.Root, func(node *ast.Node, entering bool) ast.WalkStatus {
 		if !entering {
 			return ast.WalkContinue
 		}
@@ -187,6 +175,11 @@ func rewriteTreeAssetReferences(tree *parse.Tree, options assetReferenceRewriteO
 		}
 
 		switch node.Type {
+		case ast.NodeImage:
+			reference := treenode.ImageLivePhotoVideo(node)
+			if rewritten := rewriteAssetReference(reference, options); rewritten != reference {
+				treenode.SetImageLivePhotoVideo(node, rewritten)
+			}
 		case ast.NodeLinkDest:
 			reference := node.TokensStr()
 			if rewritten := rewriteAssetReference(reference, options); rewritten != reference {
@@ -227,31 +220,79 @@ func rewriteAttributeViewValueAssetReferences(value *av.Value, options assetRefe
 			updated = true
 		}
 	}
-	if value.Relation != nil {
-		for _, content := range value.Relation.Contents {
-			updated = rewriteAttributeViewValueAssetReferences(content, options) || updated
-		}
-	}
-	if value.Rollup != nil {
-		for _, content := range value.Rollup.Contents {
-			updated = rewriteAttributeViewValueAssetReferences(content, options) || updated
-		}
+	if rewriteAttributeViewRichAssetReferences(value, options) {
+		updated = true
 	}
 	return
+}
+
+func rewriteAttributeViewRichAssetReferences(value *av.Value, options assetReferenceRewriteOptions) (updated bool) {
+	if nil == value {
+		return
+	}
+	tree, err := av.RichValueTree(value)
+	if nil != err || nil == tree {
+		return
+	}
+	ast.Walk(tree.Root, func(node *ast.Node, entering bool) ast.WalkStatus {
+		if !entering {
+			return ast.WalkContinue
+		}
+		switch node.Type {
+		case ast.NodeImage:
+			reference := treenode.ImageLivePhotoVideo(node)
+			if rewritten := rewriteAssetReference(reference, options); rewritten != reference {
+				treenode.SetImageLivePhotoVideo(node, rewritten)
+				updated = true
+			}
+		case ast.NodeLinkDest:
+			reference := node.TokensStr()
+			if rewritten := rewriteAssetReference(reference, options); rewritten != reference {
+				node.Tokens = []byte(rewritten)
+				updated = true
+			}
+		case ast.NodeTextMark:
+			if node.IsTextMarkType("a") {
+				if rewritten := rewriteAssetReference(node.TextMarkAHref, options); rewritten != node.TextMarkAHref {
+					node.TextMarkAHref = rewritten
+					updated = true
+				}
+			}
+			if node.IsTextMarkType("file-annotation-ref") {
+				rewritten := rewriteAttributeViewFileAnnotationReference(node.TextMarkFileAnnotationRefID, options)
+				if rewritten != node.TextMarkFileAnnotationRefID {
+					node.TextMarkFileAnnotationRefID = rewritten
+					updated = true
+				}
+			}
+		case ast.NodeFileAnnotationRefID:
+			reference := node.TokensStr()
+			if rewritten := rewriteAttributeViewFileAnnotationReference(reference, options); rewritten != reference {
+				node.Tokens = []byte(rewritten)
+				updated = true
+			}
+		}
+		return ast.WalkContinue
+	})
+	if !updated {
+		return
+	}
+
+	return av.SetRichValueTree(value, tree) == nil
+}
+
+func rewriteAttributeViewFileAnnotationReference(reference string, options assetReferenceRewriteOptions) string {
+	options.bindTargetBox = false
+	return rewriteAssetReference(reference, options)
 }
 
 func rewriteAttributeViewAssetReferences(attrView *av.AttributeView, options assetReferenceRewriteOptions) (updated bool) {
 	if attrView == nil {
 		return
 	}
-	for _, keyValues := range attrView.KeyValues {
-		if keyValues == nil {
-			continue
-		}
-		for _, value := range keyValues.Values {
-			updated = rewriteAttributeViewValueAssetReferences(value, options) || updated
-		}
-	}
+	attrView.VisitPersistedValues(func(value *av.Value) {
+		updated = rewriteAttributeViewValueAssetReferences(value, options) || updated
+	})
 	return
 }
 
@@ -263,7 +304,7 @@ func rewriteAttributeViewDataAssetReferences(data []byte, options assetReference
 	if !rewriteAttributeViewAssetReferences(attrView, options) {
 		return data, nil
 	}
-	if util.UseSingleLineSave {
+	if util.UseSingleLineSave.Load() {
 		return gulu.JSON.MarshalJSON(attrView)
 	}
 	return gulu.JSON.MarshalIndentJSON(attrView, "", "\t")

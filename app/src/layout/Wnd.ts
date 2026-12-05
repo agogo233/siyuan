@@ -1,3 +1,5 @@
+import {toggleMenu} from "../menus/menuToggle";
+import {copyDocumentTitlePreview} from "../protyle/header/documentTitlePreview";
 import {Layout} from "./index";
 import {genUUID} from "../util/genID";
 import {
@@ -22,39 +24,117 @@ import {
     isInEmbedBlock
 } from "../protyle/util/hasClosest";
 import {Constants} from "../constants";
+import {isCustomTabUninstalled} from "../plugin/customTabOwner";
 /// #if !BROWSER
 import {ipcRenderer, webFrame} from "electron";
 import {setModelsHash} from "../window/setHeader";
+import {closeWindowAfterLastTab, flushClosingWindowTab} from "../window/closeWin";
 /// #endif
-import {Search} from "../search";
 import {showMessage} from "../dialog/message";
 import {openFileById, updatePanelByEditor} from "../editor/util";
 import {scrollCenter} from "../util/highlightById";
-import {fetchPost} from "../util/fetch";
+import {fetchPost, fetchSyncPost} from "../util/fetch";
 import {getAllModels} from "./getAll";
 import {clearCounter} from "./status";
 import {saveScroll} from "../protyle/scroll/saveScroll";
+import {restoreTabPosition, saveTabPosition} from "../protyle/scroll/tabPosition";
+import {saveBackScroll} from "../util/backForward";
 import {Asset} from "../asset";
 import {newFile} from "../util/newFile";
 import {MenuItem} from "../menus/Menu";
 import {escapeHtml} from "../util/escape";
-import {getFrontend, isWindow} from "../util/functions";
+import {getFrontend} from "../util/functions";
 import {hideAllElements} from "../protyle/ui/hideElements";
-import {focusByOffset, getSelectionOffset} from "../protyle/util/selection";
+import {focusByOffset} from "../protyle/util/selection";
+import {getSelectionOffset} from "../protyle/util/selectionOffsets";
 import {Custom} from "./dock/Custom";
 import type {App} from "../index";
-import {unicode2Emoji} from "../emoji";
-import {closeWindow} from "../window/closeWin";
+import {getFileTreeIconHTML} from "../emoji/fileTreeIcon";
 import {newCenterEmptyTab, resizeTabs, setTabPosition} from "./tabUtil";
-import {fullscreen} from "../protyle/breadcrumb/action";
-import {setPadding} from "../protyle/ui/initUI";
 import {setPosition} from "../util/setPosition";
 import {clearOBG} from "./dock/util";
-import {recordBeforeResizeTop} from "../protyle/util/resize";
-import {sanitizeClosedTabs, setStorageVal} from "../protyle/util/compatibility";
+import {recordBeforeResizeTop, restoreBeforeResizeTop} from "../protyle/util/resize";
+import {isPhablet, sanitizeClosedTabs, setStorageVal} from "../protyle/util/compatibility";
 import {setTitle} from "../util/processTitle";
 import {dragOverScroll} from "../boot/globalEvent/dragover";
-import {clearTabDragPreview, findNextTabId, reorderTabItems} from "./tabDrag";
+import {
+    clearDocumentTabMovePreview,
+    clearTabDragPreview,
+    clearTabHoverSwitch,
+    findDefaultTabNextId,
+    findNextTabId,
+    getDocumentTabMovePosition,
+    reorderTabItems,
+    scheduleTabHoverSwitch
+} from "./tabDrag";
+import {parseDocumentTreeDragData} from "../util/fileTreeMove";
+import {pathPosix} from "../util/pathName";
+import {flushDocumentTitleBeforeClose} from "../protyle/header/documentTitleClose";
+
+interface IDocumentTabMoveTarget {
+    element: HTMLElement;
+    rootID: string;
+}
+
+const getDocumentTabMoveTarget = (target: HTMLElement, headersElement: HTMLElement) => {
+    const tabHeaderElement = hasClosestByAttribute(target, "data-type", "tab-header");
+    if (!tabHeaderElement || !headersElement.contains(tabHeaderElement)) {
+        return;
+    }
+    const tab = getInstanceById(tabHeaderElement.dataset.id) as Tab;
+    if (!(tab?.model instanceof Editor)) {
+        return;
+    }
+    const rootID = tab.model.editor.protyle.block.rootID;
+    if (!rootID) {
+        return;
+    }
+    return {
+        element: tabHeaderElement,
+        rootID,
+    };
+};
+
+const updateDocumentTabMovePreview = (target: IDocumentTabMoveTarget, tabHeadersElement: HTMLElement, clientX: number) => {
+    let dropElement = target.element.querySelector<HTMLElement>(":scope > .item__document-drop");
+    if (!target.element.classList.contains("item--document-drop") || !dropElement) {
+        clearDocumentTabMovePreview();
+        target.element.classList.add("item--document-drop");
+        tabHeadersElement.classList.add("layout-tab-bars--document-drop");
+        target.element.insertAdjacentHTML("beforeend", `<span class="item__document-drop">
+    <span class="item__document-drop-option" data-position="sibling">${escapeHtml(window.siyuan.languages.moveDocToSameLevel)}</span>
+    <span class="item__document-drop-option" data-position="child">${escapeHtml(window.siyuan.languages.moveDocAsChild)}</span>
+</span>`);
+        dropElement = target.element.querySelector<HTMLElement>(":scope > .item__document-drop");
+    }
+    const rect = dropElement.getBoundingClientRect();
+    const position = getDocumentTabMovePosition(clientX, rect.left, rect.width);
+    target.element.dataset.documentDropPosition = position;
+    dropElement.querySelectorAll<HTMLElement>(".item__document-drop-option").forEach((item) => {
+        item.classList.toggle("item__document-drop-option--active", item.dataset.position === position);
+    });
+};
+
+const moveDocumentsToTab = async (sourceIDs: string[], target: IDocumentTabMoveTarget,
+                                  position: "sibling" | "child") => {
+    if (sourceIDs.includes(target.rootID)) {
+        return;
+    }
+    let toID = target.rootID;
+    if (position === "sibling") {
+        const response = await fetchSyncPost("/api/filetree/getPathByID", {id: target.rootID});
+        if (response.code !== 0 || typeof response.data?.path !== "string" ||
+            typeof response.data?.notebook !== "string") {
+            return;
+        }
+        const parentPath = pathPosix().dirname(response.data.path);
+        toID = parentPath === "/" ? response.data.notebook : pathPosix().basename(parentPath);
+    }
+    await fetchSyncPost("/api/filetree/moveDocsByID", {
+        fromIDs: sourceIDs,
+        toID,
+    });
+};
 
 const createDragTabPlaceholder = () => {
     const dragTab = window.siyuan.dragTab;
@@ -73,8 +153,25 @@ const createDragTabPlaceholder = () => {
     return element;
 };
 
+const insertTabHeaderElement = (tabBarElement: HTMLElement, tabHeaderElement: HTMLElement) => {
+    const tabElements = (Array.from(tabBarElement.children) as HTMLElement[]).filter((item) =>
+        item !== tabHeaderElement && item.dataset.id);
+    const nextId = findDefaultTabNextId(tabElements.map((item) => ({
+        id: item.dataset.id,
+        pin: item.classList.contains("item--pin"),
+    })), tabHeaderElement.classList.contains("item--pin"));
+    const nextElement = tabElements.find((item) => item.dataset.id === nextId);
+    if (nextElement) {
+        nextElement.before(tabHeaderElement);
+    } else {
+        tabBarElement.append(tabHeaderElement);
+    }
+    return nextId;
+};
+
 export class Wnd {
     private app: App;
+    private removingOverCounter = false;
     public id: string;
     public parent?: Layout;
     public element: HTMLElement;
@@ -150,7 +247,18 @@ export class Wnd {
             this.headersElement.scrollLeft = this.headersElement.scrollLeft + event.deltaY;
         }, {passive: true});
 
+        let lastClickedTab: HTMLElement;
         this.headersElement.parentElement.addEventListener("click", (event) => {
+            const tabElement = (event.target as Element).closest<HTMLElement>('[data-type="tab-header"][data-id]');
+            const clickedTab = tabElement && this.headersElement.contains(tabElement) ? tabElement : undefined;
+            // 连续点击按页签配对，浏览器的点击次数可以超过两次。
+            if (event.button === 0 && event.detail > 1 && clickedTab && clickedTab === lastClickedTab &&
+                window.siyuan.config.fileTree.closeTabOnDoubleClick) {
+                lastClickedTab = undefined;
+                this.removeTab(clickedTab.getAttribute("data-id"));
+                return;
+            }
+            lastClickedTab = event.button === 0 ? clickedTab : undefined;
             let target = event.target as HTMLElement;
             while (target && !target.isEqualNode(this.headersElement)) {
                 if (target.classList.contains("block__icon") && target.getAttribute("data-type") === "new") {
@@ -166,24 +274,27 @@ export class Wnd {
                     } else {
                         this.switchTab(target, true);
                     }
+                    this.showHeading();
                     break;
                 }
                 target = target.parentElement;
             }
         });
         this.headersElement.parentElement.addEventListener("dblclick", (event) => {
-            let target = event.target as HTMLElement;
-            while (target && !target.isEqualNode(this.headersElement)) {
-                if (window.siyuan.config.fileTree.openFilesUseCurrentTab && target.getAttribute("data-type") === "tab-header") {
-                    target.classList.remove("item--unupdate");
-                    break;
-                }
-                target = target.parentElement;
+            const tabElement = (event.target as Element).closest<HTMLElement>('[data-type="tab-header"][data-id]');
+            if (!tabElement || !this.headersElement.contains(tabElement)) {
+                return;
+            }
+            if (!window.siyuan.config.fileTree.closeTabOnDoubleClick && window.siyuan.config.fileTree.openFilesUseCurrentTab) {
+                tabElement.classList.remove("item--unupdate");
             }
         });
         const tabHeadersElement = this.headersElement.parentElement;
         tabHeadersElement.addEventListener("dragleave", (event: DragEvent) => {
-            if (!event.dataTransfer.types.includes(Constants.SIYUAN_DROP_TAB)) {
+            const isBlockDrag = event.dataTransfer.types.includes(Constants.SIYUAN_DROP_BLOCK);
+            const isTabDrag = event.dataTransfer.types.includes(Constants.SIYUAN_DROP_TAB);
+            const isFileDrag = event.dataTransfer.types.includes(Constants.SIYUAN_DROP_FILE);
+            if (!isBlockDrag && !isTabDrag && !isFileDrag) {
                 return;
             }
             const relatedTarget = event.relatedTarget;
@@ -193,14 +304,39 @@ export class Wnd {
             const rect = tabHeadersElement.getBoundingClientRect();
             if (event.clientX < rect.left || event.clientX > rect.right ||
                 event.clientY < rect.top || event.clientY > rect.bottom) {
-                clearTabDragPreview(tabHeadersElement);
+                if (isBlockDrag) {
+                    clearTabHoverSwitch();
+                }
+                if (isTabDrag) {
+                    clearTabDragPreview(tabHeadersElement);
+                }
+                if (isFileDrag) {
+                    clearDocumentTabMovePreview(tabHeadersElement);
+                }
             }
         });
-        tabHeadersElement.addEventListener("dragover", function (event: DragEvent & {
+        tabHeadersElement.addEventListener("dragover", (event: DragEvent & {
             target: HTMLElement
-        }) {
-            const it = this as HTMLElement;
+        }) => {
+            const it = event.currentTarget as HTMLElement;
+            if (event.dataTransfer.types.includes(Constants.SIYUAN_DROP_BLOCK)) {
+                const tabHeaderElement = hasClosestByAttribute(event.target, "data-type", "tab-header");
+                if (!tabHeaderElement || !this.headersElement.contains(tabHeaderElement) ||
+                    tabHeaderElement.classList.contains("item--focus")) {
+                    clearTabHoverSwitch();
+                    return;
+                }
+                scheduleTabHoverSwitch(tabHeaderElement.dataset.id, () => {
+                    if (this.headersElement.contains(tabHeaderElement) &&
+                        !tabHeaderElement.classList.contains("item--focus") && !pdfIsLoading(this.element)) {
+                        this.switchTab(tabHeaderElement, true);
+                    }
+                }, Constants.TIMEOUT_TAB_SWITCH);
+                return;
+            }
+            clearTabHoverSwitch();
             const isFileDrag = event.dataTransfer.types.includes(Constants.SIYUAN_DROP_FILE);
+            const isDocumentDrag = event.dataTransfer.types.includes(Constants.SIYUAN_DROP_DOCUMENTS);
             const isTabDrag = event.dataTransfer.types.includes(Constants.SIYUAN_DROP_TAB);
             if (!isFileDrag && !isTabDrag) {
                 return;
@@ -213,6 +349,19 @@ export class Wnd {
             }
             if (isFileDrag) {
                 event.preventDefault();
+                if ((event.shiftKey || it.classList.contains("layout-tab-bars--document-drop")) && isDocumentDrag) {
+                    const documentTabTarget = getDocumentTabMoveTarget(event.target, this.headersElement);
+                    it.classList.remove("layout-tab-bars--drag");
+                    if (documentTabTarget) {
+                        updateDocumentTabMovePreview(documentTabTarget, it, event.clientX);
+                        event.dataTransfer.dropEffect = "move";
+                    } else {
+                        clearDocumentTabMovePreview(tabHeadersElement);
+                        event.dataTransfer.dropEffect = "none";
+                    }
+                    return;
+                }
+                clearDocumentTabMovePreview(tabHeadersElement);
                 it.classList.add("layout-tab-bars--drag");
                 return;
             }
@@ -224,33 +373,21 @@ export class Wnd {
                 const placeholderElement = createDragTabPlaceholder();
                 oldTabHeaderElement.replaceWith(placeholderElement);
                 oldTabHeaderElement = placeholderElement;
+                insertTabHeaderElement(tabBarElement, oldTabHeaderElement);
             }
             if (!oldTabHeaderElement && window.siyuan.dragElement && tabBarElement.contains(window.siyuan.dragElement)) {
                 oldTabHeaderElement = window.siyuan.dragElement;
             } else if (!oldTabHeaderElement && window.siyuan.dragElement) {
-                if (window.siyuan.dragElement.classList.contains("item--pin")) {
-                    return;
-                }
                 oldTabHeaderElement = window.siyuan.dragElement.cloneNode(true) as HTMLElement;
                 oldTabHeaderElement.setAttribute("data-clone", "true");
                 oldTabHeaderElement.removeAttribute("data-id");
                 oldTabHeaderElement.removeAttribute("draggable");
                 oldTabHeaderElement.style.removeProperty("opacity");
                 delete oldTabHeaderElement.dataset.dragDocumentId;
-                tabBarElement.append(oldTabHeaderElement);
+                insertTabHeaderElement(tabBarElement, oldTabHeaderElement);
             } else if (!oldTabHeaderElement) {
                 oldTabHeaderElement = createDragTabPlaceholder();
-                if (oldTabHeaderElement.classList.contains("item--pin")) {
-                    const firstUnpinnedElement = Array.from(tabBarElement.children).find((item: HTMLElement) =>
-                        !item.classList.contains("item--pin"));
-                    if (firstUnpinnedElement) {
-                        firstUnpinnedElement.before(oldTabHeaderElement);
-                    } else {
-                        tabBarElement.append(oldTabHeaderElement);
-                    }
-                } else {
-                    tabBarElement.append(oldTabHeaderElement);
-                }
+                insertTabHeaderElement(tabBarElement, oldTabHeaderElement);
             }
             const newTabHeaderElement = hasClosestByAttribute(event.target, "data-type", "tab-header");
             if (!newTabHeaderElement) {
@@ -271,19 +408,37 @@ export class Wnd {
                 }
             }
         });
-        tabHeadersElement.addEventListener("drop", function (event: DragEvent & {
+        tabHeadersElement.addEventListener("drop", async function (event: DragEvent & {
             target: HTMLElement
         }) {
+            clearTabHoverSwitch();
             const it = this as HTMLElement;
             if (event.dataTransfer.types.includes(Constants.SIYUAN_DROP_FILE)) {
                 // 文档树拖拽
+                const documentDragData = event.dataTransfer.types.includes(Constants.SIYUAN_DROP_DOCUMENTS) ?
+                    parseDocumentTreeDragData(event.dataTransfer.getData(Constants.SIYUAN_DROP_DOCUMENTS)) : undefined;
+                const documentMoveActive = event.shiftKey || it.classList.contains("layout-tab-bars--document-drop");
+                const documentTabTarget = getDocumentTabMoveTarget(event.target, it.firstElementChild as HTMLElement);
+                const movePosition = documentTabTarget?.element.dataset.documentDropPosition as
+                    "sibling" | "child" | undefined;
                 setPanelFocus(it.parentElement);
+                if (documentMoveActive && documentDragData) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    clearTabDragPreview(it);
+                    window.siyuan.dragElement = undefined;
+                    if (documentTabTarget && movePosition) {
+                        await moveDocumentsToTab(documentDragData.ids, documentTabTarget, movePosition);
+                    }
+                    return;
+                }
                 event.dataTransfer.getData(Constants.SIYUAN_DROP_FILE).split(",").forEach(item => {
                     if (item) {
                         openFileById({
                             app,
                             id: item,
-                            action: [Constants.CB_GET_FOCUS, Constants.CB_GET_SCROLL]
+                            action: isPhablet() ? [Constants.CB_GET_SCROLL] : [Constants.CB_GET_FOCUS, Constants.CB_GET_SCROLL],
+                            forceCurrentWindow: true,
                         });
                     }
                 });
@@ -458,9 +613,9 @@ export class Wnd {
             }
             if (targetWnd) {
                 recordBeforeResizeTop();
-                targetWnd.headersElement.append(oldTab.headElement);
+                const nextTabId = insertTabHeaderElement(targetWnd.headersElement, oldTab.headElement);
                 targetWnd.headersElement.parentElement.classList.remove("fn__none");
-                targetWnd.moveTab(oldTab);
+                targetWnd.moveTab(oldTab, nextTabId);
                 resizeTabs();
             }
         });
@@ -517,9 +672,21 @@ export class Wnd {
         }
     }
 
-    public switchTab(target: HTMLElement, pushBack = false, update = true, resize = true, isSaveLayout = true) {
+    public switchTab(target: HTMLElement, pushBack = false, update = true, resize = true, isSaveLayout = true,
+                     focusEditor = !isPhablet()) {
         let currentTab: Tab;
         let isInitActive = false;
+        // 显示相邻页签会改变源页签的高度，并触发浏览器原生滚动锚定。
+        // 在改变任何页签可见性前保存离开页签的阅读位置。
+        if (isPhablet()) {
+            this.children.forEach(item => {
+                if (target !== item.headElement && item.model instanceof Editor &&
+                    !item.panelElement.classList.contains("fn__none")) {
+                    saveTabPosition(item.model.editor.protyle);
+                    saveBackScroll(item.model.editor.protyle);
+                }
+            });
+        }
         this.children.forEach((item) => {
             if (target === item.headElement) {
                 if (item.headElement && item.headElement.classList.contains("fn__none")) {
@@ -539,6 +706,9 @@ export class Wnd {
                         }
                     }
                     item.panelElement.classList.remove("fn__none");
+                    if (isPhablet() && item.model instanceof Editor) {
+                        restoreTabPosition(item.model.editor.protyle);
+                    }
                 }
                 currentTab = item;
             } else {
@@ -556,8 +726,11 @@ export class Wnd {
         if (currentTab && currentTab.headElement) {
             const initData = currentTab.headElement.getAttribute("data-initdata");
             if (initData) {
-                currentTab.addModel(newModelByInitData(this.app, currentTab, JSON.parse(initData)));
-                currentTab.headElement.removeAttribute("data-initdata");
+                const model = newModelByInitData(this.app, currentTab, JSON.parse(initData));
+                if (model) {
+                    currentTab.addModel(model);
+                    currentTab.headElement.removeAttribute("data-initdata");
+                }
                 if (isSaveLayout) {
                     saveLayout();
                 }
@@ -567,7 +740,7 @@ export class Wnd {
 
         if (currentTab && target === currentTab.headElement) {
             if (currentTab.model instanceof Graph) {
-                currentTab.model.onGraph(false);
+                currentTab.model.onGraph();
             } else if (currentTab.model instanceof Asset && currentTab.model.pdfObject && currentTab.model.pdfObject.pdfViewer) {
                 // https://github.com/siyuan-note/siyuan/issues/5655
                 currentTab.model.pdfObject.pdfViewer.container.focus();
@@ -597,7 +770,7 @@ export class Wnd {
                     openFileById({
                         app: this.app,
                         id: keepCursorId,
-                        action: [Constants.CB_GET_FOCUS, Constants.CB_GET_SCROLL]
+                        action: isPhablet() ? [Constants.CB_GET_SCROLL] : [Constants.CB_GET_FOCUS, Constants.CB_GET_SCROLL]
                     });
                 }
                 currentTab.headElement.removeAttribute("keep-cursor");
@@ -606,15 +779,14 @@ export class Wnd {
             if (update) {
                 updatePanelByEditor({
                     protyle: currentTab.model.editor.protyle,
-                    focus: true,
+                    focus: focusEditor,
                     pushBackStack: pushBack,
                     reload: false,
                     resize,
                 });
             }
-            if (window.siyuan.editorIsFullscreen && !currentTab.model.editor.protyle.element.className.includes("fullscreen")) {
-                fullscreen(currentTab.model.editor.protyle.element);
-                setPadding(currentTab.model.editor.protyle);
+            if (window.siyuan.editorIsFullscreen) {
+                currentTab.model.editor.setFullscreen(true);
             }
         } else {
             clearOBG();
@@ -624,7 +796,7 @@ export class Wnd {
         }
     }
 
-    public addTab(tab: Tab, keepCursor = false, isSaveLayout = true, activeTime?: string) {
+    public addTab(tab: Tab, keepCursor = false, isSaveLayout = true, activeTime?: string, replaceTabID?: string) {
         if (keepCursor) {
             tab.headElement?.classList.remove("item--focus");
             tab.panelElement.classList.add("fn__none");
@@ -640,6 +812,10 @@ export class Wnd {
                 }
             }
             if (!keepCursor) {
+                if (isPhablet() && item.model instanceof Editor && !item.panelElement.classList.contains("fn__none")) {
+                    saveTabPosition(item.model.editor.protyle);
+                    saveBackScroll(item.model.editor.protyle);
+                }
                 item.headElement?.classList.remove("item--focus");
                 item.panelElement.classList.add("fn__none");
             }
@@ -682,11 +858,21 @@ export class Wnd {
             tab.callback(tab);
         }
 
+        // 预览切换先移除被替换的页签，再检查数量上限，避免关闭无关页签。
+        let replacement: boolean | Promise<boolean> = false;
+        if (replaceTabID && replaceTabID !== tab.id) {
+            replacement = this.removeTab(replaceTabID, false, false, false);
+        }
+
         // 移除 centerLayout 中的 empty
         if (this.parent.type === "center" && this.children.length === 2 && !this.children[0].headElement) {
             this.removeTab(this.children[0].id);
         } else if (this.children.length > window.siyuan.config.fileTree.maxOpenTabCount) {
-            this.removeOverCounter(isSaveLayout);
+            if (typeof replacement === "boolean") {
+                void this.removeOverCounter(isSaveLayout);
+            } else {
+                void replacement.then(() => this.removeOverCounter(isSaveLayout));
+            }
         }
         /// #if !BROWSER
         setModelsHash();
@@ -702,92 +888,119 @@ export class Wnd {
         event.stopPropagation();
     }
 
-    private renderTabList(target: HTMLElement) {
-        if (!window.siyuan.menus.menu.element.classList.contains("fn__none") &&
-            window.siyuan.menus.menu.element.getAttribute("data-name") === Constants.MENU_TAB_LIST) {
-            window.siyuan.menus.menu.remove();
+    public renderTabList(target = this.headersElement.parentElement.querySelector<HTMLElement>('[data-type="more"]'), focus = false) {
+        if (!target || this.headersElement.children.length === 0) {
             return;
         }
-        window.siyuan.menus.menu.remove();
-        window.siyuan.menus.menu.element.classList.add("b3-menu--list");
-        Array.from(this.headersElement.children).forEach((item: HTMLElement) => {
-            const iconElement = item.querySelector(".item__icon");
-            const graphicElement = item.querySelector(".item__graphic");
-            let iconHTML = undefined;
-            if (iconElement) {
-                if (iconElement.firstElementChild?.tagName === "IMG") {
-                    // 图标为图片的文档
-                    iconHTML = `<img src="${iconElement.firstElementChild.getAttribute("src")}"  class="b3-menu__icon">`;
-                } else {
-                    // 有图标的文档
-                    iconHTML = `<span class="b3-menu__icon">${iconElement.innerHTML}</span>`;
-                }
-            } else if (!graphicElement) {
-                // 没有图标的文档
-                iconHTML = unicode2Emoji(window.siyuan.storage[Constants.LOCAL_IMAGES].file, "b3-menu__icon", true);
-            }
-            window.siyuan.menus.menu.append(new MenuItem({
-                label: escapeHtml(item.querySelector(".item__text").textContent),
-                action: "iconCloseRound",
-                iconHTML,
-                icon: graphicElement ? graphicElement.firstElementChild.getAttribute("xlink:href").substring(1) : "",
-                bind: (element) => {
-                    element.addEventListener("click", (itemEvent) => {
-                        if (hasClosestByClassName(itemEvent.target as Element, "b3-menu__action")) {
-                            this.removeTab(item.getAttribute("data-id"));
-                            if (element.previousElementSibling || element.nextElementSibling) {
-                                element.remove();
-                                setPosition(window.siyuan.menus.menu.element, rect.left + rect.width - window.siyuan.menus.menu.element.clientWidth, rect.top + rect.height);
-                            } else {
-                                window.siyuan.menus.menu.remove();
-                            }
+        if (focus && !window.siyuan.menus.menu.element.classList.contains("fn__none") &&
+            window.siyuan.menus.menu.element.getAttribute("data-name") === Constants.MENU_TAB_LIST) {
+            return;
+        }
+        toggleMenu({
+            target: target,
+            toggle: !focus,
+            build: (_menu, session) => {
+                window.siyuan.menus.menu.element.classList.add("b3-menu--list");
+                Array.from(this.headersElement.children).forEach((item: HTMLElement) => {
+                    const iconElement = item.querySelector(".item__icon");
+                    const graphicElement = item.querySelector(".item__graphic");
+                    let iconHTML = undefined;
+                    if (iconElement) {
+                        if (iconElement.firstElementChild?.tagName === "IMG") {
+                            // 图标为图片的文档
+                            iconHTML = `<img src="${iconElement.firstElementChild.getAttribute("src")}"  class="b3-menu__icon">`;
                         } else {
-                            this.switchTab(item, true);
-                            this.showHeading();
-                            window.siyuan.menus.menu.remove();
+                            // 有图标的文档
+                            iconHTML = `<span class="b3-menu__icon">${iconElement.innerHTML}</span>`;
                         }
-                        itemEvent.preventDefault();
-                        itemEvent.stopPropagation();
-                    });
-                },
-                current: item.classList.contains("item--focus")
-            }).element);
-        });
-        window.siyuan.menus.menu.element.setAttribute("data-name", Constants.MENU_TAB_LIST);
-        const rect = target.getBoundingClientRect();
-        window.siyuan.menus.menu.popup({
-            x: rect.left + rect.width,
-            y: rect.top + rect.height,
-            isLeft: true
+                    } else if (!graphicElement) {
+                        // 没有图标的文档
+                        iconHTML = getFileTreeIconHTML("", "file", "b3-menu__icon", true);
+                    }
+                    window.siyuan.menus.menu.append(new MenuItem({
+                        label: escapeHtml(item.querySelector(".item__text").textContent),
+                        action: "iconCloseRound",
+                        iconHTML,
+                        icon: graphicElement ? graphicElement.firstElementChild.getAttribute("xlink:href").substring(1) : "",
+                        bind: (element) => {
+                            copyDocumentTitlePreview(item.querySelector(".item__text"), element.querySelector(".b3-menu__label"));
+                            element.addEventListener("click", (itemEvent) => {
+                                if (hasClosestByClassName(itemEvent.target as Element, "b3-menu__action")) {
+                                    const closed = (success: boolean) => {
+                                        if (!success || !session.isCurrent() || !element.isConnected) return;
+                                        if (element.previousElementSibling || element.nextElementSibling) {
+                                            element.remove();
+                                            setPosition(window.siyuan.menus.menu.element, rect.left + rect.width - window.siyuan.menus.menu.element.clientWidth, rect.top + rect.height);
+                                        } else {
+                                            window.siyuan.menus.menu.remove();
+                                        }
+                                    };
+                                    const result = this.removeTab(item.getAttribute("data-id"));
+                                    if (typeof result === "boolean") {
+                                        closed(result);
+                                    } else {
+                                        void result.then(closed);
+                                    }
+                                } else {
+                                    this.switchTab(item, true);
+                                    this.showHeading();
+                                    window.siyuan.menus.menu.remove();
+                                }
+                                itemEvent.preventDefault();
+                                itemEvent.stopPropagation();
+                            });
+                        },
+                        current: item.classList.contains("item--focus")
+                    }).element);
+                });
+                window.siyuan.menus.menu.element.setAttribute("data-name", Constants.MENU_TAB_LIST);
+                const rect = target.getBoundingClientRect();
+                session.show(() => window.siyuan.menus.menu.popup({
+                    x: rect.left + rect.width,
+                    y: rect.top + rect.height,
+                    h: rect.height,
+                    isLeft: true
+                }));
+                if (focus) {
+                    const menu = window.siyuan.menus.menu;
+                    const activeElement = document.activeElement;
+                    const currentElement = menu.element.querySelector<HTMLElement>(".b3-menu__item--selected") ||
+                        menu.element.querySelector<HTMLElement>(".b3-menu__item");
+                    currentElement?.classList.add("b3-menu__item--current");
+                    currentElement?.focus({preventScroll: true});
+                    currentElement?.scrollIntoView({block: "nearest"});
+                    // 仅在焦点仍位于菜单内时恢复，避免页签切换后抢回原编辑器焦点。
+                    menu.removeCB = () => {
+                        if (activeElement instanceof HTMLElement && activeElement.isConnected &&
+                            menu.element.contains(document.activeElement)) {
+                            activeElement.focus({preventScroll: true});
+                        }
+                    };
+                }
+
+            },
         });
     }
 
-    private removeOverCounter(isSaveLayout = false) {
-        let removeId: string;
-        let openTime: string;
-        let removeCount = 0;
-        this.children.forEach((item, index) => {
-            if (!item.headElement) {
-                return;
+    private async removeOverCounter(isSaveLayout = false) {
+        if (this.removingOverCounter) return;
+        this.removingOverCounter = true;
+        const attempted = new Set<Tab>();
+        const isOverLimit = () => this.children.length > window.siyuan.config.fileTree.maxOpenTabCount;
+        const isClosable = (tab: Tab) => !!tab.headElement &&
+            !tab.headElement.classList.contains("item--pin") && !tab.headElement.classList.contains("item--focus");
+        try {
+            while (isOverLimit()) {
+                const candidates = this.children.filter(item => !attempted.has(item) && isClosable(item));
+                candidates.sort((a, b) => (a.headElement.getAttribute("data-activetime") || "").localeCompare(
+                    b.headElement.getAttribute("data-activetime") || ""));
+                const item = candidates[0];
+                if (!item) break;
+                attempted.add(item);
+                await this.removeTab(item.id, false, false, isSaveLayout, false, () => isOverLimit() && isClosable(item));
             }
-            if (item.headElement.classList.contains("item--pin") || item.headElement.classList.contains("item--focus")) {
-                return;
-            }
-            removeCount++;
-            if (!openTime) {
-                openTime = item.headElement.getAttribute("data-activetime");
-                removeId = this.children[index].id;
-            } else if (item.headElement.getAttribute("data-activetime") < openTime) {
-                openTime = item.headElement.getAttribute("data-activetime");
-                removeId = this.children[index].id;
-            }
-        });
-        if (removeId) {
-            this.removeTab(removeId, false, false, isSaveLayout);
-            removeCount--;
-        }
-        if (removeCount > 0 && this.children.length > window.siyuan.config.fileTree.maxOpenTabCount) {
-            this.removeOverCounter(isSaveLayout);
+        } finally {
+            this.removingOverCounter = false;
         }
     }
 
@@ -801,46 +1014,48 @@ export class Wnd {
                     item.destroy();
                 }
             });
+        }
+        try {
             model.destroy();
-            return;
-        }
-        if (model instanceof Search) {
-            model.destroy();
-            return;
-        }
-        if (model instanceof Asset) {
-            if (model.pdfObject && model.pdfObject.pdfLoadingTask) {
-                model.pdfObject.pdfLoadingTask.destroy();
-            }
-        }
-        if (model instanceof Custom) {
-            if (model.destroy) {
-                model.destroy();
-            }
+        } catch (error) {
+            if (!(model instanceof Custom)) { throw error; }
+            console.error("Plugin tab destroy failed:", error);
         }
         model.send("closews", {});
     }
 
-    private removeTabAction = (id: string, isBatchClose = false, animate = true, isSaveLayout = true) => {
+    private removeTabAction = (id: string, isBatchClose = false, animate = true, isSaveLayout = true, sourceRemoved = false) => {
+        let removedTab = false;
         this.children.find((item, index) => {
             if (item.id !== id) {
                 return;
             }
+            removedTab = !!item.headElement;
+            /// #if !BROWSER
+            if (!sourceRemoved && removedTab && item.model instanceof Editor && item.model.editor) {
+                flushClosingWindowTab(item.model.editor);
+            }
+            /// #endif
             window.siyuan.storage[Constants.LOCAL_CLOSED_TABS] =
                 sanitizeClosedTabs(window.siyuan.storage[Constants.LOCAL_CLOSED_TABS]);
-            if (window.siyuan.storage[Constants.LOCAL_CLOSED_TABS].length > Constants.SIZE_UNDO) {
-                window.siyuan.storage[Constants.LOCAL_CLOSED_TABS].pop();
-            }
-            if (item.headElement && !isSensitiveTab(item)) {
+            if (item.headElement && !isSensitiveTab(item) && !isCustomTabUninstalled(item)) {
                 const tabJSON = {};
                 layoutToJSON(item, tabJSON);
                 window.siyuan.storage[Constants.LOCAL_CLOSED_TABS].push(tabJSON);
             }
+            while (window.siyuan.storage[Constants.LOCAL_CLOSED_TABS].length > Constants.SIZE_UNDO) {
+                window.siyuan.storage[Constants.LOCAL_CLOSED_TABS].shift();
+            }
             setStorageVal(Constants.LOCAL_CLOSED_TABS, window.siyuan.storage[Constants.LOCAL_CLOSED_TABS]);
             if (item.model instanceof Custom && item.model.beforeDestroy) {
-                item.model.beforeDestroy();
+                try {
+                    item.model.beforeDestroy();
+                } catch (error) {
+                    console.error("Plugin tab beforeDestroy failed:", error);
+                }
             }
-            if (item.model instanceof Editor) {
+            if (!sourceRemoved && item.model instanceof Editor) {
+                saveBackScroll(item.model.editor.protyle);
                 saveScroll(item.model.editor.protyle);
                 // 更新文档关闭时间（批量关闭页签时由 closeTabByType 批量处理，这里不单独调用）
                 if (!isBatchClose) {
@@ -915,12 +1130,6 @@ export class Wnd {
         if (window.siyuan.layout.centerLayout) {
             const wnd = getWndByLayout(window.siyuan.layout.centerLayout);
             if (!wnd) {
-                /// #if !BROWSER
-                if (isWindow()) {
-                    closeWindow(this.app);
-                    return;
-                }
-                /// #endif
                 const wnd = new Wnd(this.app);
                 window.siyuan.layout.centerLayout.addWnd(wnd);
                 wnd.addTab(newCenterEmptyTab(this.app), false, false);
@@ -936,28 +1145,51 @@ export class Wnd {
         webFrame.clearCache();
         ipcRenderer.send(Constants.SIYUAN_CMD, "clearCache");
         setModelsHash();
+        if (removedTab) {
+            void closeWindowAfterLastTab(this.app);
+        }
         /// #endif
     };
 
-    public removeTab(id: string, isBatchClose = false, animate = true, isSaveLayout = true) {
+    // 源已关闭或删除时立即清理明文，不能再等待该源上的保存和上传。
+    // Pending title saves resolve to the close result; other paths remain synchronous.
+    public removeTab(id: string, isBatchClose = false, animate = true, isSaveLayout = true, sourceRemoved = false,
+                     canClose?: () => boolean): boolean | Promise<boolean> {
         for (let index = 0; index < this.children.length; index++) {
             const item = this.children[index];
             if (item.id === id) {
+                if (sourceRemoved) {
+                    this.removeTabAction(id, isBatchClose, false, isSaveLayout, true);
+                    return true;
+                }
+                if (canClose?.() === false) {
+                    return false;
+                }
                 if ((item.model instanceof Editor) && item.model.editor?.protyle) {
-                    if (item.model.editor.protyle.upload.isUploading) {
+                    if (item.model.editor.isUploading()) {
                         showMessage(window.siyuan.languages.uploading);
-                        return;
+                        return false;
+                    }
+                    const model = item.model;
+                    const pending = flushDocumentTitleBeforeClose(model.editor,
+                        () => this.removeTabAction(id, isBatchClose, animate, isSaveLayout),
+                        () => this.children.includes(item) && item.model === model, canClose);
+                    if (pending) {
+                        return pending;
                     }
                     this.removeTabAction(id, isBatchClose, animate, isSaveLayout);
                 } else {
                     this.removeTabAction(id, isBatchClose, animate, isSaveLayout);
                 }
-                return;
+                return true;
             }
         }
+        return false;
     }
 
     public moveTab(tab: Tab, nextId?: string) {
+        const protyle = tab.model instanceof Editor ? tab.model.editor.protyle : undefined;
+        const scrollTop = protyle?.contentElement.scrollTop;
         let rangeData: {
             id: string,
             start: number,
@@ -1030,6 +1262,12 @@ export class Wnd {
         tab.parent = this;
         hideAllElements(["toolbar"]);
         setTabPosition();
+        if (protyle) {
+            // 在浏览器绘制前恢复阅读位置，保留锚点供尺寸动画结束后再次校准。
+            if (!restoreBeforeResizeTop(protyle, false)) {
+                protyle.contentElement.scrollTop = scrollTop;
+            }
+        }
     }
 
     public split(direction: Config.TUILayoutDirection, after = true) {

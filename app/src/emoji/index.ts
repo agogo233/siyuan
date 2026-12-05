@@ -1,40 +1,30 @@
+import {getDocTreeItem} from "../layout/dock/docTree/rowData";
+import {bindDatePicker} from "../datePicker/binding";
+import {IColorPickerHandle, openInternalColorPicker} from "../colorPicker";
+import {parseColor} from "../colorPicker/model";
+import {updateNotebookBreadcrumbIcon} from "../protyle/breadcrumb/iconRefresh";
+import {config as configApi} from "../config/util/configApi";
 import {getRandom, isMobile} from "../util/functions";
 import {fetchPost} from "../util/fetch";
+import {ContractFormData} from "../util/contractFormData";
 import {Constants} from "../constants";
-/// #if !MOBILE
-import {Files} from "../layout/dock/Files";
-import {getDockByType} from "../layout/tabUtil";
-/// #endif
 import {getAllEditor, getAllModels} from "../layout/getAll";
 import {Dialog} from "../dialog";
 import {setPosition} from "../util/setPosition";
 import {setStorageVal, updateHotkeyTip} from "../protyle/util/compatibility";
 import {getLuteInstance} from "../protyle/render/setLute";
-import * as dayjs from "dayjs";
-import {
-    bindDynamicIconTarget,
-    genEmojiImageHTML,
-    getIconSearchText,
-    getIconValueKind,
-    getNetworkIconName,
-    normalizeNetworkIconURL,
-    normalizeRecentIconValue,
-    parseBase64Image,
-    updateRecentIconValues,
-} from "./iconValue";
+import dayjs from "dayjs";
+import {bindDynamicIconTarget, getIconSearchText, getIconValueKind, getNetworkIconName, normalizeNetworkIconURL, normalizeRecentIconValue, parseBase64Image, unicode2Emoji, updateRecentIconValues} from "./iconValue";
 import {showMessage} from "../dialog/message";
 import {escapeAttr, escapeHtml} from "../util/escape";
-import {
-    collectEmojiMatches,
-    getActiveEmojiCategory,
-    getEmojiItemMap,
-    getEmojiPanelResizeAction,
-    getEmojiVirtualChunks,
-    getRandomEmojiCategories,
-    groupCustomEmojiItems,
-    type TEmojiPanelPageMode,
-    type TRandomEmojiScope,
-} from "./panel";
+import {collectEmojiMatches, getActiveEmojiCategory, getEmojiItemMap, getEmojiPanelResizeAction, getEmojiVirtualChunks, getRandomEmojiCategories, groupCustomEmojiItems, type TEmojiPanelPageMode, type TRandomEmojiScope} from "./panel";
+import {getFileTreeIconHTML, updateFileTreeItemIcon} from "./fileTreeIcon";
+import {bindBottomSheetDialog} from "../mobile/util/bindBottomSheetDialog";
+import {activeBlur} from "../mobile/util/keyboardToolbar";
+import {bindEmojiSheetSelection} from "../mobile/util/bindEmojiSheetSelection";
+import {getDynamicIconValue} from "./dynamicIcon";
+
+export {unicode2Emoji};
 
 export const getRandomEmoji = (scope: TRandomEmojiScope = "all") => {
     const categories = getRandomEmojiCategories(window.siyuan.emojis, scope);
@@ -43,35 +33,6 @@ export const getRandomEmoji = (scope: TRandomEmojiScope = "all") => {
     }
     const category = categories[getRandom(0, categories.length - 1)];
     return category.items[getRandom(0, category.items.length - 1)].unicode;
-};
-
-export const unicode2Emoji = (unicode: string, className = "", needSpan = false, lazy = false) => {
-    if (!unicode) {
-        return "";
-    }
-    let emoji = "";
-    const imageHTML = genEmojiImageHTML(unicode, className, lazy);
-    if (imageHTML) {
-        emoji = Lute.Sanitize(imageHTML);
-    } else {
-        try {
-            unicode.split("-").forEach(item => {
-                if (item.length < 5) {
-                    emoji += String.fromCodePoint(parseInt("0" + item, 16));
-                } else {
-                    emoji += String.fromCodePoint(parseInt(item, 16));
-                }
-            });
-        } catch (e) {
-            // 自定义表情搜索报错 https://github.com/siyuan-note/siyuan/issues/5883
-            // 这里忽略错误不做处理
-        }
-        emoji = Lute.Sanitize(emoji);
-        if (needSpan) {
-            emoji = `<span class="${className}">${emoji}</span>`;
-        }
-    }
-    return emoji;
 };
 
 const genEmojiButton = (unicode: string, label: string, lazy = false) => {
@@ -207,6 +168,10 @@ export class EmojiPanelController {
     private virtualTimer = 0;
     private virtualKey = 0;
     private columnCount = 10;
+    private panelWidth = 0;
+    private rowHeight = 34;
+    private rowGap = 0;
+    private measuredItem?: HTMLElement;
     private selectedUnicode = "";
     private categoryOffsets: {id: string, top: number}[] = [];
     private builtInChunkOffsets: {element: HTMLElement, categoryID: string, top: number, bottom: number}[] = [];
@@ -216,13 +181,27 @@ export class EmojiPanelController {
 
     constructor(private panelElement: HTMLElement, private typeElement: HTMLElement, private options: TEmojiPanelOptions) {
         this.panelElement.addEventListener("scroll", this.handleScroll, {passive: true});
-        this.resizeObserver = new ResizeObserver(() => {
-            if (!this.active || this.pageMode === "search" || this.panelElement.clientWidth === 0) {
+        this.resizeObserver = new ResizeObserver((entries) => {
+            if (!this.active || this.pageMode === "search") {
                 return;
             }
+            if (this.panelElement.clientWidth === 0) {
+                this.panelWidth = 0;
+                return;
+            }
+            if (this.panelElement.clientWidth === this.panelWidth &&
+                !entries.some(entry => entry.target === this.measuredItem)) {
+                if (this.pageMode === "common") {
+                    this.renderVisibleBuiltInChunks(this.categoryID);
+                    this.ensureCurrentSelection();
+                }
+                return;
+            }
+            const rowHeight = this.rowHeight;
+            const rowGap = this.rowGap;
             const columnCount = this.getColumnCount();
             const resizeAction = getEmojiPanelResizeAction(this.pageMode, this.columnCount, columnCount);
-            if (resizeAction === "render") {
+            if (resizeAction === "render" || rowHeight !== this.rowHeight || rowGap !== this.rowGap) {
                 if (this.pageMode === "custom") {
                     this.renderCustomPage();
                 } else {
@@ -333,6 +312,9 @@ export class EmojiPanelController {
     public activate() {
         this.active = true;
         this.resizeObserver.observe(this.panelElement);
+        if (this.measuredItem?.isConnected) {
+            this.resizeObserver.observe(this.measuredItem);
+        }
         if (!this.categoryID || this.panelElement.childElementCount === 0) {
             this.renderInitial();
             return;
@@ -429,7 +411,8 @@ export class EmojiPanelController {
         const chunksHTML = getEmojiVirtualChunks(items, this.columnCount).map((chunk) => {
             const key = (++this.virtualKey).toString();
             this.virtualItems.set(key, chunk);
-            const height = Math.ceil(chunk.length / this.columnCount) * 34;
+            const rows = Math.ceil(chunk.length / this.columnCount);
+            const height = rows * this.rowHeight + Math.max(0, rows - 1) * this.rowGap;
             return `<div class="emojis__content emojis__chunk" data-virtual-key="${key}" style="height:${height}px"></div>`;
         }).join("");
         return `<div class="emojis__section"${groupAttribute}${categoryAttribute}>${titleHTML}<div class="emojis__chunks">${chunksHTML}</div></div>`;
@@ -446,30 +429,39 @@ export class EmojiPanelController {
             this.renderVirtualChunk(firstChunk);
         }
         this.selectElement(targetElement.querySelector(".emojis__item"));
+        this.updateCategoryOffsets();
         const categoryOffset = this.categoryOffsets.find((item) => item.id === targetElement.dataset.category);
         if (categoryOffset) {
             this.panelElement.scrollTop = categoryOffset.top;
         }
     }
 
+    private getPanelOffsetTop(element: HTMLElement) {
+        // 使用布局坐标，避免弹窗缩放影响分类定位和虚拟分块的可见范围。
+        let top = 0;
+        for (let current = element; current; current = current.offsetParent as HTMLElement) {
+            top += current.offsetTop;
+        }
+        for (let current = this.panelElement; current; current = current.offsetParent as HTMLElement) {
+            top -= current.offsetTop;
+        }
+        return top;
+    }
+
     private updateCategoryOffsets() {
-        const panelTop = this.panelElement.getBoundingClientRect().top;
         this.categoryOffsets = Array.from(this.panelElement.querySelectorAll<HTMLElement>(".emojis__section[data-category]"))
             .map((item) => ({
                 id: item.dataset.category || "",
-                top: item.getBoundingClientRect().top - panelTop + this.panelElement.scrollTop,
+                top: this.getPanelOffsetTop(item),
             }));
     }
 
     private updateBuiltInChunkOffsets() {
-        const panelTop = this.panelElement.getBoundingClientRect().top;
-        const scrollTop = this.panelElement.scrollTop;
         this.builtInChunkOffsets = Array.from(this.panelElement.querySelectorAll<HTMLElement>(".emojis__chunk"))
             .map((element) => {
-                const rect = element.getBoundingClientRect();
-                const top = rect.top - panelTop + scrollTop;
+                const top = this.getPanelOffsetTop(element);
                 const categoryID = element.closest<HTMLElement>(".emojis__section")?.dataset.category || "";
-                return {element, categoryID, top, bottom: top + rect.height};
+                return {element, categoryID, top, bottom: top + element.offsetHeight};
             });
     }
 
@@ -477,7 +469,25 @@ export class EmojiPanelController {
         if (this.panelElement.clientWidth === 0) {
             return this.columnCount;
         }
-        return Math.max(1, Math.floor(Math.max(34, this.panelElement.clientWidth - 12) / 34));
+        // 在面板内测量实际样式，使虚拟占位尺寸与主题设置的按钮尺寸保持一致。
+        this.panelWidth = this.panelElement.clientWidth;
+        const section = document.createElement("div");
+        section.className = "emojis__section";
+        section.style.visibility = "hidden";
+        section.innerHTML = `<div class="emojis__chunks"><div class="emojis__content emojis__chunk">${genEmojiButton("1f600", "", true)}</div></div>`;
+        this.panelElement.append(section);
+        const content = section.querySelector<HTMLElement>(".emojis__content");
+        const item = content.firstElementChild as HTMLElement;
+        const itemStyle = getComputedStyle(item);
+        const contentStyle = getComputedStyle(content);
+        const number = (value: string) => parseFloat(value) || 0;
+        const width = item.offsetWidth + number(itemStyle.marginLeft) + number(itemStyle.marginRight);
+        const gap = number(contentStyle.columnGap);
+        const availableWidth = content.clientWidth - number(contentStyle.paddingLeft) - number(contentStyle.paddingRight);
+        this.rowHeight = item.offsetHeight + number(itemStyle.marginTop) + number(itemStyle.marginBottom);
+        this.rowGap = number(contentStyle.rowGap);
+        section.remove();
+        return width > 0 ? Math.max(1, Math.floor((availableWidth + gap) / (width + gap))) : this.columnCount;
     }
 
     private observeVirtualChunks() {
@@ -550,6 +560,15 @@ export class EmojiPanelController {
             return;
         }
         element.innerHTML = items.map((item) => this.getItemHTML(item)).join("");
+        if (!this.measuredItem?.isConnected) {
+            if (this.measuredItem) {
+                this.resizeObserver.unobserve(this.measuredItem);
+            }
+            this.measuredItem = element.firstElementChild as HTMLElement;
+            if (this.measuredItem && this.active) {
+                this.resizeObserver.observe(this.measuredItem);
+            }
+        }
         this.observeImages(element);
         this.restoreVirtualSelection(element);
     }
@@ -790,7 +809,7 @@ export const addEmoji = (unicode: string) => {
         Constants.SIZE_UNDO,
     );
 
-    fetchPost("/api/setting/setEmoji", {emoji: window.siyuan.config.editor.emoji});
+    configApi.set("editor.emoji", window.siyuan.config.editor.emoji);
 };
 
 const genWeekdayOptions = (lang: string, weekdayType: string) => {
@@ -826,11 +845,13 @@ export const openEmojiPanel = (
         custom?: boolean,
         ownerElement?: HTMLElement,
         targetID?: string,
+        insertRange?: Range,
     }) => {
+    if ((type === "doc" || type === "notebook") && (window.siyuan.config.readonly || window.siyuan.isPublish)) {
+        return;
+    }
     if (type !== "av") {
         window.siyuan.menus.menu.remove();
-    } else {
-        window.siyuan.menus.menu.removeScrollEvent();
     }
 
     const popoverElement = options?.ownerElement?.closest<HTMLElement>(".block__popover");
@@ -875,13 +896,22 @@ export const openEmojiPanel = (
         }
     };
 
+    let disposeSheet: ReturnType<typeof bindBottomSheetDialog> | undefined;
+    let disposeSelection: (() => void) | undefined;
+    let dynamicColorPicker: IColorPickerHandle;
+    let dynamicColorPending = false;
+    let dynamicColorSequence = 0;
     const dialog = new Dialog({
-        disableAnimation: true,
-        transparent: true,
+        disableAnimation: !isMobile(),
+        transparent: !isMobile(),
         hideCloseIcon: true,
-        width: isMobile() ? "80vw" : "368px",
-        height: "50vh",
+        width: isMobile() ? "100vw" : "368px",
+        height: isMobile() ? "min(40vh, 360px)" : "50vh",
         destroyCallback: () => {
+            dynamicDatePicker?.destroy();
+            dynamicColorPicker?.destroy();
+            disposeSheet?.();
+            disposeSelection?.();
             clearPastedCustomIcon();
             emojiPanelState.controller?.destroy();
         },
@@ -892,8 +922,8 @@ export const openEmojiPanel = (
         <div data-type="tab-custom" class="ariaLabel block__icon block__icon--show${options?.custom ? " fn__none" : ""}" aria-label="${escapeAttr(escapeHtml(customEmojiLabel))}"><svg><use xlink:href="#iconStar"></use></svg></div>
         <div class="fn__space"></div>
         <div data-type="tab-dynamic" class="ariaLabel block__icon block__icon--show${options?.dynamic ? " fn__none" : ""}" aria-label="${window.siyuan.languages.dynamicIcon}"><svg><use xlink:href="#iconCalendar"></use></svg></div>
-        <div class="fn__space${type === "av" ? " fn__none" : ""}"></div>
-        <div data-type="tab-link" class="ariaLabel block__icon block__icon--show${type === "av" ? " fn__none" : ""}" aria-label="${window.siyuan.languages.upload} ${window.siyuan.languages.image}"><svg><use xlink:href="#iconUpload"></use></svg></div>
+        <div class="fn__space"></div>
+        <div data-type="tab-link" class="ariaLabel block__icon block__icon--show" aria-label="${window.siyuan.languages.upload} ${window.siyuan.languages.image}"><svg><use xlink:href="#iconUpload"></use></svg></div>
         <div class="fn__flex-1"></div>
         <span class="block__icon block__icon--show fn__flex-center ariaLabel${type === "insert" ? " fn__none" : ""}" data-action="remove" aria-label="${window.siyuan.languages.remove}"><svg><use xlink:href="#iconTrashcan"></use></svg></span>
     </div>
@@ -904,7 +934,7 @@ export const openEmojiPanel = (
                 <span class="fn__space"></span>
                 <label class="b3-form__icon fn__flex-1" style="overflow:initial;">
                     <svg class="b3-form__icon-icon"><use xlink:href="#iconSearch"></use></svg>
-                    <input class="b3-form__icon-input b3-text-field fn__block" placeholder="${window.siyuan.languages.searchPlaceholder}">
+                    <input spellcheck="false" class="b3-form__icon-input b3-text-field fn__block" placeholder="${window.siyuan.languages.searchPlaceholder}">
                 </label>
                 <span class="fn__space"></span>
                 <span class="block__icon block__icon--show fn__flex-center ariaLabel" data-action="random" aria-label="${window.siyuan.languages.random}"><svg><use xlink:href="#iconDices"></use></svg></span>
@@ -924,12 +954,12 @@ export const openEmojiPanel = (
                 <div class="color__square fn__pointer${dynamicCurrentObj.color === "#ea5d97" ? " color__square--current" : ""}" style="background-color:#ea5d97"></div>
                 <div class="color__square fn__pointer${dynamicCurrentObj.color === "#93627f" ? " color__square--current" : ""}" style="background-color:#93627f"></div>
                 <div class="color__square fn__pointer${dynamicCurrentObj.color === "#5f6368" ? " color__square--current" : ""}" style="background-color:#5f6368"></div>
-                <div class="fn__space--small"></div>
-                <input type="text" class="b3-text-field fn__flex-1 fn__flex-center" value="${dynamicCurrentObj.color}">
+                <div class="fn__space--small fn__flex-1"></div>
+                <button type="button" data-type="dynamic-color" class="b3-button b3-button--outline fn__flex-center" aria-label="${window.siyuan.languages.colorFont}">${escapeHtml(dynamicCurrentObj.color)}</button>
             </div>
             <div class="fn__flex">
                 <span class="fn__space"></span>
-                <span class="fn__flex-center ft__on-surface" style="width: 89px">${window.siyuan.languages.language}</span>
+                <span class="fn__flex-center ft__on-surface" style="flex: 0 0 89px;overflow-wrap: anywhere">${window.siyuan.languages.language}</span>
                 <span class="fn__space--small"></span>
                 <select class="b3-select fn__flex-1">
                     <option value="" ${dynamicCurrentObj.lang === "" ? " selected" : ""}>${window.siyuan.languages.themeOS}</option>
@@ -942,7 +972,7 @@ export const openEmojiPanel = (
             <div class="fn__hr"></div>
             <div class="fn__flex">
                 <span class="fn__space"></span>
-                <span class="fn__flex-center ft__on-surface" style="width: 89px">${window.siyuan.languages.date}</span>
+                <span class="fn__flex-center ft__on-surface" style="flex: 0 0 89px;overflow-wrap: anywhere">${window.siyuan.languages.date}</span>
                 <span class="fn__space--small"></span>
                 <input type="date" max="9999-12-31" class="b3-text-field fn__flex-1" value="${dynamicCurrentObj.date}"/>
                 <span class="fn__space--small"></span>
@@ -952,7 +982,7 @@ export const openEmojiPanel = (
             <div class="fn__hr"></div>
             <div class="fn__flex">
                 <span class="fn__space"></span>
-                <span class="fn__flex-center ft__on-surface" style="width: 89px">${window.siyuan.languages.format}</span>
+                <span class="fn__flex-center ft__on-surface" style="flex: 0 0 89px;overflow-wrap: anywhere">${window.siyuan.languages.format}</span>
                 <span class="fn__space--small"></span>
                 <select class="b3-select fn__flex-1">
                     ${genWeekdayOptions(dynamicCurrentObj.lang, dynamicCurrentObj.weekdayType)}
@@ -971,9 +1001,9 @@ export const openEmojiPanel = (
             <div class="fn__hr"></div>
             <div class="fn__flex">
                 <span class="fn__space"></span>
-                <span class="fn__flex-center ft__on-surface" style="width: 89px">${window.siyuan.languages.custom}</span>
+                <span class="fn__flex-center ft__on-surface" style="flex: 0 0 89px;overflow-wrap: anywhere">${window.siyuan.languages.custom}</span>
                 <span class="fn__space--small"></span>
-                <input type="text" class="b3-text-field fn__flex-1" value="">
+                <input type="text" data-role="dynamic-text" class="b3-text-field fn__flex-1" value="">
                 <span class="fn__space"></span>
             </div>
             <div>
@@ -1001,7 +1031,7 @@ export const openEmojiPanel = (
             <div class="fn__none emojis__link-input">
                 <label class="emojis__link-value">
                     <span class="b3-label__text">URL / Base64</span>
-                    <textarea class="b3-text-field fn__block" data-type="network-icon-url"
+                    <textarea spellcheck="false" class="b3-text-field fn__block" data-type="network-icon-url"
                               placeholder="https://... / data:image/..."></textarea>
                 </label>
                 <div class="emojis__link-footer">
@@ -1018,7 +1048,7 @@ export const openEmojiPanel = (
                 </div>
                 <label class="emojis__link-name">
                     <span class="b3-label__text">${window.siyuan.languages.fileName}</span>
-                    <input class="b3-text-field fn__block" data-type="custom-icon-name" placeholder="path/to/icon">
+                    <input spellcheck="false" class="b3-text-field fn__block" data-type="custom-icon-name" placeholder="path/to/icon">
                 </label>
                 <div class="fn__none emojis__link-footer emojis__link-footer--choice">
                     <button class="b3-button b3-button--cancel emojis__link-choice-back" data-action="back-custom-icon">${window.siyuan.languages.returnLabel}</button>
@@ -1043,8 +1073,24 @@ export const openEmojiPanel = (
     }
     dialog.element.querySelector(".b3-dialog__container").setAttribute("data-menu", "true");
     const dialogElement = dialog.element.querySelector(".b3-dialog") as HTMLElement;
-    dialogElement.style.justifyContent = "inherit";
-    dialogElement.style.alignItems = "inherit";
+    if (isMobile()) {
+        const destroyDialog = dialog.destroy.bind(dialog);
+        dialog.destroy = (destroyOptions?: IObject) => {
+            disposeSheet?.freeze();
+            if (dialog.element.contains(document.activeElement)) {
+                activeBlur(true);
+            }
+            destroyDialog(destroyOptions);
+        };
+        disposeSheet = bindBottomSheetDialog(dialog, async () => dialog.destroy());
+        if (type === "insert" && options?.insertRange) {
+            disposeSelection = bindEmojiSheetSelection(
+                dialog.element.querySelector(".b3-dialog__container"), options.insertRange.cloneRange());
+        }
+    } else {
+        dialogElement.style.justifyContent = "inherit";
+        dialogElement.style.alignItems = "inherit";
+    }
     let currentTab = window.siyuan.storage[Constants.LOCAL_EMOJIS].currentTab;
     const currentTabElement = dialog.element.querySelector(`[data-type="tab-${currentTab}"]`);
     if (!currentTabElement || currentTabElement.classList.contains("fn__none")) {
@@ -1054,7 +1100,9 @@ export const openEmojiPanel = (
     const currentBodyTab = customEmojiPage ? "emoji" : currentTab;
     dialog.element.querySelector(`.emojis__tabheader [data-type="tab-${currentTab}"]`).classList.add("block__icon--active");
     dialog.element.querySelector(`.emojis__tabbody [data-type="tab-${currentBodyTab}"]`).classList.remove("fn__none");
-    setPosition(dialog.element.querySelector(".b3-dialog__container"), position.x, position.y, position.h, position.w);
+    if (!isMobile()) {
+        setPosition(dialog.element.querySelector(".b3-dialog__container"), position.x, position.y, position.h, position.w);
+    }
     const networkIconInputElement = dialog.element.querySelector('[data-type="network-icon-url"]') as HTMLTextAreaElement;
     const customIconFileElement = dialog.element.querySelector('[data-type="custom-icon-file"]') as HTMLInputElement;
     const customIconNameElement = dialog.element.querySelector('[data-type="custom-icon-name"]') as HTMLInputElement;
@@ -1215,15 +1263,13 @@ export const openEmojiPanel = (
             return;
         }
 
-        const formData = new FormData();
-        formData.append("name", customIconNameElement.value);
-        if (networkURL) {
-            formData.append("url", networkURL);
-        } else {
-            formData.append("file", customIconFile);
-        }
+        const formData = new ContractFormData({
+            name: customIconNameElement.value,
+            url: networkURL || undefined,
+            file: networkURL ? undefined : customIconFile,
+        });
         fetchPost("/api/system/addCustomEmoji", formData, (response) => {
-            if (typeof response?.data?.path !== "string") {
+            if (response.code !== 0 || typeof response.data?.path !== "string") {
                 showMessage(window.siyuan.languages.kernelFault8);
                 return;
             }
@@ -1414,7 +1460,14 @@ export const openEmojiPanel = (
                     unicode = target.getAttribute("data-unicode");
                     dialog.destroy();
                 } else if (target.classList.contains("emoji__dynamic-item")) {
-                    unicode = target.getAttribute("src");
+                    if (dynamicColorPending || !dynamicDateElement.checkValidity()) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        break;
+                    }
+                    const url = new URLSearchParams(target.getAttribute("src").replace(dynamicURL, ""));
+                    url.set("color", dynamicCurrentObj.color);
+                    unicode = getDynamicIconValue(dynamicURL + url.toString());
                     dialog.destroy();
                 } else {
                     // 随机
@@ -1488,8 +1541,11 @@ export const openEmojiPanel = (
                 }
                 break;
             } else if (target.classList.contains("color__square")) {
-                dynamicTextElements[0].value = target.getAttribute("style").replace("background-color:", "");
-                dynamicTextElements[0].dispatchEvent(new CustomEvent("input"));
+                dynamicColorSequence++;
+                dynamicColorPicker?.destroy();
+                dynamicColorPending = false;
+                dynamicCurrentObj.color = target.getAttribute("style").replace("background-color:", "");
+                renderDynamicColor(dynamicCurrentObj.color);
                 break;
             } else if ("clearDate" === target.dataset.action) {
                 dynamicDateElement.value = "";
@@ -1520,36 +1576,59 @@ export const openEmojiPanel = (
         });
     });
     const dynamicDateElement = dialog.element.querySelector('[data-type="tab-dynamic"] [type="date"]') as HTMLInputElement;
+    const dynamicDatePicker = bindDatePicker(dynamicDateElement);
     dynamicDateElement.addEventListener("change", () => {
+        if (!dynamicDateElement.checkValidity()) { return; }
         dialog.element.querySelectorAll(".fn__flex-wrap .emoji__dynamic-item").forEach(item => {
             const url = new URLSearchParams(item.getAttribute("src").replace(dynamicURL, ""));
             url.set("date", dynamicDateElement.value ? dayjs(dynamicDateElement.value).format("YYYY-MM-DD") : "");
             item.setAttribute("src", dynamicURL + url.toString());
         });
     });
-    const dynamicTextElements: NodeListOf<HTMLInputElement> = dialog.element.querySelectorAll('[data-type="tab-dynamic"] [type="text"]');
+    const dynamicColorElement = dialog.element.querySelector<HTMLButtonElement>('[data-type="dynamic-color"]');
+    const dynamicTextElement = dialog.element.querySelector<HTMLInputElement>('[data-role="dynamic-text"]');
     const dynamicTextImgElement = dialog.element.querySelector('.emoji__dynamic-item[data-type="text"]');
-    dynamicTextElements[0].addEventListener("input", () => {
-        if (!dynamicTextElements[0].value.startsWith("#")) {
-            return;
-        }
+    const renderDynamicColor = (color: string) => {
         dialog.element.querySelectorAll(".emoji__dynamic-item").forEach(item => {
             const url = new URLSearchParams(item.getAttribute("src").replace(dynamicURL, ""));
-            url.set("color", dynamicTextElements[0].value);
+            url.set("color", color);
             item.setAttribute("src", dynamicURL + url.toString());
         });
         dialog.element.querySelectorAll(".color__square").forEach((item: HTMLElement) => {
-            if (item.style.backgroundColor === dynamicTextElements[0].value) {
+            if (item.getAttribute("style").replace("background-color:", "") === color) {
                 item.classList.add("color__square--current");
             } else {
                 item.classList.remove("color__square--current");
             }
         });
+        dynamicColorElement.textContent = dynamicCurrentObj.color;
+    };
+    dynamicColorElement.addEventListener("click", () => {
+        const color = parseColor(dynamicCurrentObj.color);
+        if (!color) { showMessage(window.siyuan.languages.invalidColor); return; }
+        const sequence = ++dynamicColorSequence;
+        dynamicColorPending = true;
+        dynamicColorPicker = openInternalColorPicker({ownerElement: dynamicColorElement, value: color.hex,
+            title: window.siyuan.languages.color,
+            onPreview: value => {
+                if (sequence === dynamicColorSequence && !window.siyuan.config.readonly) { renderDynamicColor(value.hex); }
+            },
+            onPreviewEnd: () => {
+                if (sequence === dynamicColorSequence) { renderDynamicColor(dynamicCurrentObj.color); }
+            },
+        });
+        void dynamicColorPicker.result.then(result => {
+            if (sequence !== dynamicColorSequence) { return; }
+            dynamicColorPending = false;
+            if (result.type === "confirm" && dialog.element.isConnected && !dialog.element.dataset.dialogClosing &&
+                !window.siyuan.config.readonly) { dynamicCurrentObj.color = result.value.hex; }
+            renderDynamicColor(dynamicCurrentObj.color);
+        });
     });
-    dynamicTextElements[1].value = dynamicCurrentObj.content;
-    dynamicTextElements[1].addEventListener("input", () => {
+    dynamicTextElement.value = dynamicCurrentObj.content;
+    dynamicTextElement.addEventListener("input", () => {
         const url = new URLSearchParams(dynamicTextImgElement.getAttribute("src").replace(dynamicURL, ""));
-        url.set("content", dynamicTextElements[1].value);
+        url.set("content", dynamicTextElement.value);
         dynamicTextImgElement.setAttribute("src", dynamicURL + url.toString());
     });
 };
@@ -1558,7 +1637,7 @@ export const updateOutlineEmoji = (unicode: string, id: string) => {
     /// #if !MOBILE
     getAllModels().outline.forEach(model => {
         if (model.blockId === id) {
-            model.headerElement.nextElementSibling.firstElementChild.outerHTML = unicode2Emoji(unicode || window.siyuan.storage[Constants.LOCAL_IMAGES].file, "b3-list-item__graphic", true);
+            model.headerElement.nextElementSibling.firstElementChild.outerHTML = getFileTreeIconHTML(unicode, "file", "b3-list-item__graphic", true);
         }
     });
     /// #endif
@@ -1572,39 +1651,18 @@ export const updateFileTreeEmoji = (unicode: string, id: string, icon = "iconFil
             return;
         }
         if (notebook) {
-            notebook.icon = unicode;
+            updateNotebookBreadcrumbIcon(id, unicode);
             if (notebook.encrypted && notebook.closed) {
                 return;
             }
         }
     }
-    let emojiElement;
-    /// #if MOBILE
-    if (!isNotebookIcon) {
-        emojiElement = document.querySelector(
-            `#sidebar [data-type="sidebar-file"] [data-node-id="${id}"] .b3-list-item__icon`
-        );
-    } else {
-        emojiElement = document.querySelector(
-            `#sidebar [data-type="sidebar-file"] ul[data-url="${id}"] > li[data-type="navigation-root"] .b3-list-item__icon`
-        ) || document.querySelector(
-            `#sidebar [data-type="sidebar-file"] li[data-url="${id}"] .b3-list-item__icon`
-        );
-    }
-    /// #else
-    const dockFile = getDockByType("file");
-    if (dockFile) {
-        const files = dockFile.data.file as Files;
-        if (!isNotebookIcon) {
-            emojiElement = files.element.querySelector(`[data-node-id="${id}"] .b3-list-item__icon`);
-        } else {
-            emojiElement = files.element.querySelector(`[data-node-id="${id}"] .b3-list-item__icon`) || files.element.querySelector(`[data-url="${id}"] .b3-list-item__icon`) || files.closeElement.querySelector(`[data-url="${id}"] .b3-list-item__icon`);
+    document.querySelectorAll<HTMLElement>(".sy__file li[data-tree-key], [data-type=sidebar-file] li[data-tree-key], .file-tree__pins li[data-tree-key]").forEach(row => {
+        const item = getDocTreeItem(row);
+        if (item?.id === id && ((item.kind === "notebook") === isNotebookIcon || row.closest(".file-tree__pins"))) {
+            updateFileTreeItemIcon(row, unicode, isNotebookIcon ? "notebook" : undefined);
         }
-    }
-    /// #endif
-    if (emojiElement) {
-        emojiElement.innerHTML = unicode2Emoji(unicode || (!isNotebookIcon ? (emojiElement.previousElementSibling.classList.contains("fn__hidden") ? window.siyuan.storage[Constants.LOCAL_IMAGES].file : window.siyuan.storage[Constants.LOCAL_IMAGES].folder) : window.siyuan.storage[Constants.LOCAL_IMAGES].note));
-    }
+    });
 };
 
 export const getEmojiDesc = (emoji: IEmojiItem) => {

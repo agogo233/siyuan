@@ -1,10 +1,6 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package agent
 
@@ -74,10 +70,12 @@ type capabilityAuthorizer interface {
 type configCapabilityAuthorizer struct{}
 
 func (configCapabilityAuthorizer) Allows(id string, _ capabilityAccessContext) bool {
-	if kernelModel.Conf == nil || kernelModel.Conf.AI == nil || kernelModel.Conf.AI.Agent == nil {
+	confAIReadSnapshot := kernelModel.Conf.LoadAI()
+
+	if kernelModel.Conf == nil || confAIReadSnapshot == nil || confAIReadSnapshot.Agent == nil {
 		return true
 	}
-	return kernelModel.Conf.AI.Agent.CapabilityPolicy.Allows(id)
+	return confAIReadSnapshot.Agent.CapabilityPolicy.Allows(id)
 }
 
 var currentCapabilityAuthorizer capabilityAuthorizer = configCapabilityAuthorizer{}
@@ -89,10 +87,12 @@ type capabilityApprover interface {
 type configCapabilityApprover struct{}
 
 func (configCapabilityApprover) Decision(id, action string, _ capabilityAccessContext) string {
-	if kernelModel.Conf == nil || kernelModel.Conf.AI == nil || kernelModel.Conf.AI.Agent == nil {
+	confAIReadSnapshot := kernelModel.Conf.LoadAI()
+
+	if kernelModel.Conf == nil || confAIReadSnapshot == nil || confAIReadSnapshot.Agent == nil {
 		return conf.ApprovalDecisionRisk
 	}
-	return kernelModel.Conf.AI.Agent.ApprovalPolicy.Decision(id, action)
+	return confAIReadSnapshot.Agent.ApprovalPolicy.Decision(id, action)
 }
 
 var currentCapabilityApprover capabilityApprover = configCapabilityApprover{}
@@ -121,9 +121,11 @@ func (registration *capabilityRegistration) browserEffectsFor(action string) (to
 }
 
 type capabilitySet struct {
-	definitions   []openai.Tool
-	registrations map[string]*capabilityRegistration
-	ids           map[string]*capabilityRegistration
+	mcpServices           []mcpService
+	definitions           []openai.Tool
+	registrations         map[string]*capabilityRegistration
+	ids                   map[string]*capabilityRegistration
+	toolRoundLimitReached bool
 }
 
 func (set *capabilitySet) registration(modelName string) *capabilityRegistration {
@@ -169,6 +171,26 @@ func capabilityAllowed(id string, context capabilityAccessContext) bool {
 	return currentCapabilityAuthorizer.Allows(id, context)
 }
 
+func capabilityOwnerAvailable(source, runtime, ownerID string) bool {
+	confAIReadSnapshot := kernelModel.Conf.LoadAI()
+
+	if source != "mcp" && runtime != "mcp" {
+		return true
+	}
+	if ownerID == "" {
+		return true
+	}
+	if kernelModel.Conf == nil || confAIReadSnapshot == nil || confAIReadSnapshot.MCP == nil {
+		return false
+	}
+	for _, server := range confAIReadSnapshot.MCP.Servers {
+		if server.ID == ownerID {
+			return server.Enabled
+		}
+	}
+	return false
+}
+
 func buildCapabilitySet(frontendCapabilities []FrontendCapability, accessContext capabilityAccessContext) (*capabilitySet, error) {
 	set := &capabilitySet{
 		registrations: map[string]*capabilityRegistration{},
@@ -176,13 +198,6 @@ func buildCapabilitySet(frontendCapabilities []FrontendCapability, accessContext
 	}
 	for _, tool := range tools.GetAllTools() {
 		id := tools.CapabilityIDForTool(tool)
-		if id == "" || !capabilityAllowed(id, accessContext) {
-			continue
-		}
-		registered, validator := tools.LookupToolWithValidator(tool.Name)
-		if registered != tool || validator == nil {
-			continue
-		}
 		runtime := tool.Runtime
 		if runtime == "" {
 			runtime = "kernel"
@@ -190,6 +205,14 @@ func buildCapabilitySet(frontendCapabilities []FrontendCapability, accessContext
 		source := tool.Source
 		if source == "" {
 			source = "native"
+		}
+		if id == "" || !tool.IsAvailable() || !capabilityOwnerAvailable(source, runtime, tool.OwnerID) ||
+			!capabilityAllowed(id, accessContext) {
+			continue
+		}
+		registered, validator := tools.LookupToolWithValidator(tool.Name)
+		if registered != tool || validator == nil {
+			continue
 		}
 		registration := &capabilityRegistration{
 			ID:            id,
@@ -285,12 +308,16 @@ func (set *capabilitySet) add(registration *capabilityRegistration) error {
 	}
 	set.ids[registration.ID] = registration
 	set.registrations[registration.ModelName] = registration
+	parameters := convertSchema(registration.InputSchema)
+	if registration.Tool != nil && (registration.Tool.Source == "native" || registration.Tool.Source == "") {
+		parameters = nativeModelSchema(parameters)
+	}
 	set.definitions = append(set.definitions, openai.Tool{
 		Type: openai.ToolTypeFunction,
 		Function: &openai.FunctionDefinition{
 			Name:        registration.ModelName,
 			Description: registration.Description,
-			Parameters:  convertSchema(registration.InputSchema),
+			Parameters:  parameters,
 		},
 	})
 	return nil
@@ -335,12 +362,17 @@ func capabilityStillExecutable(registration *capabilityRegistration, args map[st
 	}
 	accessContext := registration.AccessContext
 	accessContext.Arguments = args
-	if !capabilityAllowed(registration.ID, accessContext) {
+	ownerID := registration.OwnerID
+	if ownerID == "" && registration.Tool != nil {
+		ownerID = registration.Tool.OwnerID
+	}
+	if !capabilityOwnerAvailable(registration.Source, registration.Runtime, ownerID) ||
+		!capabilityAllowed(registration.ID, accessContext) {
 		return false
 	}
 	if registration.isBrowser() {
 		return true
 	}
 	current, validator := tools.LookupToolWithValidator(registration.ModelName)
-	return current != nil && current == registration.Tool && validator == registration.Validator
+	return current.IsAvailable() && current == registration.Tool && validator == registration.Validator
 }

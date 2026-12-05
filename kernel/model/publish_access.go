@@ -1,22 +1,14 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package model
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -26,6 +18,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +29,7 @@ import (
 	"github.com/siyuan-note/filelock"
 	"github.com/siyuan-note/logging"
 	"github.com/siyuan-note/siyuan/kernel/av"
+	"github.com/siyuan-note/siyuan/kernel/cache"
 	"github.com/siyuan-note/siyuan/kernel/sql"
 	"github.com/siyuan-note/siyuan/kernel/treenode"
 	"github.com/siyuan-note/siyuan/kernel/util"
@@ -112,6 +106,8 @@ func GetPublishAccess() (ret PublishAccess) {
 }
 
 func SetPublishAccess(inputPublishAccess PublishAccess) (err error) {
+	finishDocTreeChange := cache.BeginDocTreeMutation("")
+	defer finishDocTreeChange()
 	now := time.Now().UnixMilli()
 	publishAccessLock.Lock()
 	defer publishAccessLock.Unlock()
@@ -140,6 +136,7 @@ func SetPublishAccess(inputPublishAccess PublishAccess) (err error) {
 		err = errors.New(msg)
 		return
 	}
+	IncSyncIfNeeded(publishAccessPath)
 	return
 }
 
@@ -291,7 +288,6 @@ func PurgePublishAccess() {
 		}
 	}
 	SetPublishAccess(tempPublishAccess)
-	return
 }
 
 func CheckPathAccessableByPublishIgnore(box string, path string, publishIgnore PublishAccess) bool {
@@ -301,6 +297,17 @@ func CheckPathAccessableByPublishIgnore(box string, path string, publishIgnore P
 		}
 	}
 	return true
+}
+
+// PublishVisibleDocPathFilter 返回发布读者可见文档路径的判定函数，口径与读者可见的发布视图一致：
+// 隐藏、禁止发布以及加密笔记本中的文档都不计入读者统计。
+func PublishVisibleDocPathFilter(boxID string, publishAccess PublishAccess) func(docPath string) bool {
+	publishInvisible := GetInvisiblePublishAccess(publishAccess)
+	publishDisable := GetDisablePublishAccess(publishAccess)
+	return func(docPath string) bool {
+		return CheckPathAccessableByPublishIgnore(boxID, docPath, publishInvisible) &&
+			CheckPathAccessableByPublishIgnore(boxID, docPath, publishDisable)
+	}
 }
 
 // IsEncryptedPublishRuntimeTarget 判断发布读取目标是否属于当前可解析的加密笔记本。
@@ -392,6 +399,25 @@ func CheckBlockIdAccessableByPublishAccessInBox(c *gin.Context, publishAccess Pu
 	return checkBlockTreeAccessableByPublishAccess(c, publishAccess, bt)
 }
 
+func NewPublishRefAccessChecker(c *gin.Context) func(string, string) bool {
+	if !IsReadOnlyRoleContext(c) {
+		return nil
+	}
+	publishAccess := GetPublishAccess()
+	publishDisable := filterDisablePublishAccess(publishAccess)
+	checked := map[[2]string]bool{}
+	return func(id, boxID string) bool {
+		key := [2]string{id, boxID}
+		if allowed, ok := checked[key]; ok {
+			return allowed
+		}
+		bt := treenode.GetBlockTreeInExactBox(id, boxID)
+		allowed := getBlockTreePublishAccessStatus(c, publishAccess, publishDisable, bt) == PublishAccessAllowed
+		checked[key] = allowed
+		return allowed
+	}
+}
+
 func CheckBlockIdMetadataAccessableByPublishAccess(c *gin.Context, publishAccess PublishAccess, blockID string) bool {
 	return CheckBlockIdMetadataAccessableByPublishAccessInBox(c, publishAccess, blockID, "")
 }
@@ -420,11 +446,6 @@ func CheckBlockTreeMetadataAccessableByPublishAccess(c *gin.Context, publishAcce
 	return password == "" || CheckPublishAuthCookie(c, passwordID, password)
 }
 
-func CheckBlockIdDiscoverableByPublishAccessInBox(publishAccess PublishAccess, blockID, boxID string) bool {
-	bt := treenode.GetBlockTreeInBox(blockID, boxID)
-	return CheckBlockTreeDiscoverableByPublishAccess(publishAccess, bt)
-}
-
 func CheckBlockTreeDiscoverableByPublishAccess(publishAccess PublishAccess, bt *treenode.BlockTree) bool {
 	if bt == nil || IsEncryptedBoxDeniedByPublishAccess(bt.BoxID) {
 		return false
@@ -437,11 +458,14 @@ func CheckBlockTreeDiscoverableByPublishAccess(publishAccess PublishAccess, bt *
 }
 
 func GetBlockTreePublishAccessStatus(c *gin.Context, publishAccess PublishAccess, bt *treenode.BlockTree) PublishAccessStatus {
+	return getBlockTreePublishAccessStatus(c, publishAccess, filterDisablePublishAccess(publishAccess), bt)
+}
+
+func getBlockTreePublishAccessStatus(c *gin.Context, publishAccess, publishDisable PublishAccess, bt *treenode.BlockTree) PublishAccessStatus {
 	if bt == nil || IsEncryptedBoxDeniedByPublishAccess(bt.BoxID) {
 		return PublishAccessDenied
 	}
 
-	publishDisable := filterDisablePublishAccess(publishAccess)
 	if !CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishDisable) {
 		return PublishAccessDenied
 	}
@@ -457,24 +481,87 @@ func checkBlockTreeAccessableByPublishAccess(c *gin.Context, publishAccess Publi
 	return GetBlockTreePublishAccessStatus(c, publishAccess, bt) == PublishAccessAllowed
 }
 
+// publishAuthCookieTTL 发布密码认证 Cookie 的服务端有效期，与下发的 MaxAge 保持一致。
+const publishAuthCookieTTL = 24 * time.Hour
+
+// publishAuthCookieKey 是签发发布密码认证 Cookie 的进程级随机密钥。
+// Cookie 值不能由客户端根据 ID 和密码计算，否则内容接口会成为绕过密码接口限流的密码预言机
+// https://github.com/siyuan-note/siyuan/security/advisories/GHSA-6fw6-h6p3-c6gf
+var (
+	publishAuthCookieKey     []byte
+	publishAuthCookieKeyOnce sync.Once
+)
+
+func initPublishAuthCookieKey() {
+	publishAuthCookieKeyOnce.Do(func() {
+		publishAuthCookieKey = make([]byte, 32)
+		if _, err := rand.Read(publishAuthCookieKey); err != nil {
+			logging.LogFatalf(logging.ExitCodeFatal, "initialize publish auth cookie key failed: %s", err)
+		}
+	})
+}
+
+// PublishAuthCookieValue 返回发布密码认证 Cookie 的值：过期时间加 HMAC 签名。
+// 值依赖进程级密钥，客户端无法离线计算；内核内部和测试都应通过它构造 Cookie。
+func PublishAuthCookieValue(ID, password string) string {
+	return publishAuthCookieValue(ID, password, time.Now().Add(publishAuthCookieTTL).Unix())
+}
+
+func publishAuthCookieValue(ID, password string, expiry int64) string {
+	expiryStr := strconv.FormatInt(expiry, 10)
+	return expiryStr + ":" + publishAuthCookieSignature(ID, password, expiryStr)
+}
+
+func publishAuthCookieSignature(ID, password, expiry string) string {
+	initPublishAuthCookieKey()
+	mac := hmac.New(sha256.New, publishAuthCookieKey)
+	mac.Write([]byte(ID))
+	mac.Write([]byte{0})
+	mac.Write([]byte(password))
+	mac.Write([]byte{0})
+	mac.Write([]byte(expiry))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// checkPublishAuthCookieValue 校验 Cookie 值的签名与服务端过期时间。
+func checkPublishAuthCookieValue(value, ID, password string) bool {
+	expiryStr, signature, ok := strings.Cut(value, ":")
+	if !ok {
+		return false
+	}
+	expiry, err := strconv.ParseInt(expiryStr, 10, 64)
+	if nil != err || time.Now().Unix() > expiry {
+		return false
+	}
+	return util.AuthCodeEquals(signature, publishAuthCookieSignature(ID, password, expiryStr))
+}
+
 func SetPublishAuthCookie(c *gin.Context, ID string, password string) {
-	authCookie := util.SHA256Hash([]byte(ID + password))
 	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     "publish-auth-" + ID,
-		Value:    authCookie,
-		MaxAge:   24 * 60 * 60,
-		Path:     "/",
-		Secure:   util.SSL,
+		Name:   "publish-auth-" + ID,
+		Value:  PublishAuthCookieValue(ID, password),
+		MaxAge: int(publishAuthCookieTTL.Seconds()),
+		Path:   "/",
+		// 只有客户端连接确实使用 TLS 时才标记 Secure，与发布会话 Cookie 保持一致
+		// https://github.com/siyuan-note/siyuan/security/advisories/GHSA-hpj5-f7cj-vvwr
+		Secure:   util.SSL || util.IsTLSRequest(c.Request),
 		HttpOnly: true,
 	})
 }
 
 func CheckPublishAuthCookie(c *gin.Context, ID string, password string) bool {
+	if nil == c {
+		return false
+	}
 	authCookie, err := c.Request.Cookie("publish-auth-" + ID)
-	return err == nil && authCookie.Value == util.SHA256Hash([]byte(ID+password))
+	if nil != err {
+		return false
+	}
+	return checkPublishAuthCookieValue(authCookie.Value, ID, password)
 }
 
-func assetPathFromDataRelativePath(relPath string) (assetPath, boxID string, ok bool) {
+// AssetPathFromDataRelativePath 从 data 相对路径提取文档中使用的资源路径和笔记本 ID。
+func AssetPathFromDataRelativePath(relPath string) (assetPath, boxID string, ok bool) {
 	pathParts := strings.Split(relPath, "/")
 	if 1 < len(pathParts) && pathParts[0] == "assets" {
 		return strings.Join(pathParts, "/"), "", true
@@ -500,18 +587,24 @@ func CheckAbsPathAccessableByPublishAccess(c *gin.Context, absPath string, publi
 	if gulu.File.IsSubPath(util.DataDir, absPath) {
 		relPath, err := filepath.Rel(util.DataDir, absPath)
 		if err != nil {
-			return true
+			return false
 		}
 
 		relPath = strings.ReplaceAll(relPath, "\\", "/")
 
 		pathParts := strings.Split(relPath, "/")
 		if len(pathParts) <= 1 {
-			return true
+			return false
 		}
 
-		if assetPath, box, ok := assetPathFromDataRelativePath(relPath); ok {
-			return checkAssetPathAccessableByPublishAccess(c, publishAccess, assetPath, box)
+		if assetPath, box, ok := AssetPathFromDataRelativePath(relPath); ok {
+			// 文档级资源必须由所属文档目录授权，避免同名资源借用其他文档的发布权限
+			// https://github.com/siyuan-note/siyuan/security/advisories/GHSA-xxqp-6jxw-qr84
+			ownerAbsPath := ""
+			if "" != box && !strings.HasPrefix(relPath, box+"/assets/") {
+				ownerAbsPath = absPath
+			}
+			return checkAssetPathAccessableByPublishAccess(c, publishAccess, assetPath, box, ownerAbsPath)
 		}
 
 		if ast.IsNodeIDPattern(pathParts[0]) {
@@ -525,26 +618,64 @@ func CheckAbsPathAccessableByPublishAccess(c *gin.Context, absPath string, publi
 	return false
 }
 
-func checkAssetPathAccessableByPublishAccess(c *gin.Context, publishAccess PublishAccess, assetPath, boxID string) bool {
-	publishIgnore := GetDisablePublishAccess(publishAccess)
+func newPublishAccessItemFilter(c *gin.Context, publishAccess PublishAccess) *attributeViewItemFilter {
 	itemAccessCache := map[*av.AttributeView]map[string]bool{}
-	itemFilter := func(attrView *av.AttributeView, itemID string) bool {
-		itemAccess := itemAccessCache[attrView]
-		if nil == itemAccess {
-			itemAccess = map[string]bool{}
-			itemAccessCache[attrView] = itemAccess
-		}
-		if accessable, ok := itemAccess[itemID]; ok {
-			return accessable
-		}
+	nestedBlockAccessCache := map[string]bool{}
+	return &attributeViewItemFilter{
+		item: func(attrView *av.AttributeView, itemID string) bool {
+			itemAccess := itemAccessCache[attrView]
+			if nil == itemAccess {
+				itemAccess = map[string]bool{}
+				itemAccessCache[attrView] = itemAccess
+			}
+			if accessable, ok := itemAccess[itemID]; ok {
+				return accessable
+			}
 
-		accessable := checkAttributeViewItemIDAccessableByPublishAccess(c, publishAccess, attrView, itemID)
-		itemAccess[itemID] = accessable
-		return accessable
+			accessable := checkAttributeViewItemIDAccessableByPublishAccess(c, publishAccess, attrView, itemID)
+			itemAccess[itemID] = accessable
+			return accessable
+		},
+		nested: func(value *av.Value) bool {
+			blockID := attributeViewNestedValueBlockID(value)
+			if "" == blockID {
+				return nil != value && value.IsDetached
+			}
+			if accessable, ok := nestedBlockAccessCache[blockID]; ok {
+				return accessable
+			}
+
+			accessable := CheckBlockIdAccessableByPublishAccess(c, publishAccess, blockID)
+			nestedBlockAccessCache[blockID] = accessable
+			return accessable
+		},
 	}
+}
+
+// attributeViewNestedValueBlockID 返回嵌套值绑定的块 ID；非绑定行或缺少绑定信息时返回空串。
+func attributeViewNestedValueBlockID(value *av.Value) string {
+	if nil == value || value.IsDetached {
+		return ""
+	}
+	if nil != value.Block && "" != value.Block.ID {
+		return value.Block.ID
+	}
+	return value.BlockID
+}
+
+func checkAssetPathAccessableByPublishAccess(c *gin.Context, publishAccess PublishAccess, assetPath, boxID, ownerAbsPath string) bool {
+	publishIgnore := GetDisablePublishAccess(publishAccess)
+	itemFilter := newPublishAccessItemFilter(c, publishAccess)
 	for _, bt := range treenode.GetBlockTreesByType("d") {
 		if "" != boxID && bt.BoxID != boxID {
 			continue
+		}
+
+		if "" != ownerAbsPath {
+			ownedPath := filepath.Join(util.DataDir, bt.BoxID, filepath.FromSlash(filepath.Dir(bt.Path)), filepath.FromSlash(assetPath))
+			if filepath.Clean(ownedPath) != ownerAbsPath {
+				continue
+			}
 		}
 
 		passwordID, password := GetPathPasswordByPublishAccess(bt.BoxID, bt.Path, publishAccess)
@@ -565,8 +696,8 @@ func FilterViewByPublishAccess(c *gin.Context, publishAccess PublishAccess, view
 	ret = viewable
 
 	switch ret.GetType() {
-	case av.LayoutTypeTable:
-		table := ret.(*av.Table)
+	case av.LayoutTypeTable, av.LayoutTypeList, av.LayoutTypeCalendar:
+		table := av.TableFromViewable(ret)
 		filteredRows := []*av.TableRow{}
 		for _, row := range table.Rows {
 			if checkAttributeViewItemAccessableByPublishAccess(c, publishAccess, row) {
@@ -574,6 +705,10 @@ func FilterViewByPublishAccess(c *gin.Context, publishAccess PublishAccess, view
 			}
 		}
 		table.Rows = filteredRows
+		if ret.GetType() == av.LayoutTypeCalendar {
+			table.RowCount = len(filteredRows)
+			table.CalendarTargetDate = nil
+		}
 		if table.Groups != nil {
 			for i, viewable := range table.Groups {
 				table.Groups[i] = FilterViewByPublishAccess(c, publishAccess, viewable)
@@ -651,6 +786,63 @@ func checkAttributeViewBlockTreesAccessableByPublishAccess(c *gin.Context, publi
 	return false
 }
 
+// FilterBlockAttrsByPublishAccess 返回读者可读取的块属性副本，移除编辑器专属备注和不可访问属性视图绑定。
+func FilterBlockAttrsByPublishAccess(c *gin.Context, publishAccess PublishAccess, attrs map[string]string) map[string]string {
+	ret := make(map[string]string, len(attrs))
+	for name, value := range attrs {
+		if "memo" == name {
+			continue
+		}
+		ret[name] = value
+	}
+	avIDs, ok := ret[av.NodeAttrNameAvs]
+	if !ok {
+		return ret
+	}
+	filtered := filterAttributeViewIDsByPublishAccess(c, publishAccess, avIDs)
+	if "" == filtered {
+		delete(ret, av.NodeAttrNameAvs)
+	} else {
+		ret[av.NodeAttrNameAvs] = filtered
+	}
+	return ret
+}
+
+// FilterBlockIALByPublishAccess 返回读者可读取的 IAL 副本，移除编辑器专属备注和不可访问属性视图绑定。
+func FilterBlockIALByPublishAccess(c *gin.Context, publishAccess PublishAccess, ial [][]string) [][]string {
+	ret := make([][]string, 0, len(ial))
+	for _, attr := range ial {
+		if 2 > len(attr) {
+			ret = append(ret, attr)
+			continue
+		}
+		if "memo" == attr[0] {
+			continue
+		}
+		if av.NodeAttrNameAvs != attr[0] {
+			ret = append(ret, attr)
+			continue
+		}
+		if filtered := filterAttributeViewIDsByPublishAccess(c, publishAccess, attr[1]); "" != filtered {
+			ret = append(ret, []string{attr[0], filtered})
+		}
+	}
+	return ret
+}
+
+func filterAttributeViewIDsByPublishAccess(c *gin.Context, publishAccess PublishAccess, value string) string {
+	ids := strings.Split(value, ",")
+	ret := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if "" == id || !CheckAttributeViewAccessableByPublishAccess(c, publishAccess, id) {
+			continue
+		}
+		ret = append(ret, id)
+	}
+	return strings.Join(ret, ",")
+}
+
 func FilterAttributeViewByPublishAccess(c *gin.Context, publishAccess PublishAccess, avID, blockID string, viewable av.Viewable) av.Viewable {
 	viewable = FilterViewByPublishAccess(c, publishAccess, viewable)
 	attrView, boxID := parseAttributeViewForPublishAccess(avID, blockID)
@@ -667,6 +859,21 @@ func FilterAttributeViewByPublishAccess(c *gin.Context, publishAccess PublishAcc
 	}
 	filter.filterViewable(attrView, viewable)
 	return viewable
+}
+
+// AVExportPublishFilter 为导出路径提供发布访问过滤，nil 表示调用方已确认无需过滤（管理员导出）。
+type AVExportPublishFilter func(view av.Viewable, avID, blockID string) av.Viewable
+
+// NewAVExportPublishFilter 为发布读者构造导出用的属性视图过滤器，非读者角色返回 nil。
+func NewAVExportPublishFilter(c *gin.Context) AVExportPublishFilter {
+	if !IsReadOnlyRoleContext(c) {
+		return nil
+	}
+
+	publishAccess := GetPublishAccess()
+	return func(view av.Viewable, avID, blockID string) av.Viewable {
+		return FilterAttributeViewByPublishAccess(c, publishAccess, avID, blockID, view)
+	}
 }
 
 func parseAttributeViewForPublishAccess(avID, blockID string) (attrView *av.AttributeView, boxID string) {
@@ -707,8 +914,8 @@ func (filter *attributeViewPublishAccessFilter) filterViewable(attrView *av.Attr
 	}
 
 	switch viewable.GetType() {
-	case av.LayoutTypeTable:
-		table := viewable.(*av.Table)
+	case av.LayoutTypeTable, av.LayoutTypeList, av.LayoutTypeCalendar:
+		table := av.TableFromViewable(viewable)
 		filter.filterGroupValue(attrView, table.BaseInstance)
 		for _, row := range table.Rows {
 			if nil == row {
@@ -780,9 +987,33 @@ func (filter *attributeViewPublishAccessFilter) filterBaseValue(attrView *av.Att
 		key, _ = attrView.GetKey(baseValue.Value.KeyID)
 	}
 	value, changed := filter.filterValue(attrView, key, baseValue.Value, itemID)
+	if "" != value.RenderedContent && !filter.checkRenderTemplateDependencies(attrView, key, itemID) {
+		if !changed {
+			value = cloneAttributeViewSensitiveValue(value)
+			changed = true
+		}
+		value.RenderedContent = ""
+	}
 	if changed {
 		baseValue.Value = value
 	}
+}
+
+func (filter *attributeViewPublishAccessFilter) checkRenderTemplateDependencies(attrView *av.AttributeView,
+	key *av.Key, itemID string) bool {
+	if nil == attrView || nil == key || "" == strings.TrimSpace(key.RenderTemplate) {
+		return false
+	}
+	dependencies := sql.GetTemplateKeyRelevantKeys(attrView, key)
+	if 1 > len(dependencies) {
+		return false
+	}
+	for _, dependency := range dependencies {
+		if !filter.checkKeyDependencies(attrView, dependency, itemID, map[string]bool{}) {
+			return false
+		}
+	}
+	return true
 }
 
 func (filter *attributeViewPublishAccessFilter) filterValue(attrView *av.AttributeView, key *av.Key, value *av.Value, itemID string) (*av.Value, bool) {
@@ -951,6 +1182,15 @@ func (filter *attributeViewPublishAccessFilter) checkKeyDependencies(attrView *a
 				return false
 			}
 		}
+	case av.KeyTypeTemplate:
+		for _, dependency := range sql.GetTemplateKeyRelevantKeys(attrView, key) {
+			if dependency.ID == key.ID {
+				continue
+			}
+			if !filter.checkKeyDependencies(attrView, dependency, itemID, visited) {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -1064,22 +1304,70 @@ func checkAttributeViewItemIDAccessableByPublishAccess(
 }
 
 func FilterBlockAttributeViewKeysByPublishAccess(c *gin.Context, publishAccess PublishAccess, blockAttributeViewKeys []*BlockAttributeViewKeys) (ret []*BlockAttributeViewKeys) {
-	publishIgnore := GetDisablePublishAccess(publishAccess)
+	publishInvisible := GetInvisiblePublishAccess(publishAccess)
+	publishDisable := GetDisablePublishAccess(publishAccess)
 	ret = []*BlockAttributeViewKeys{}
 	for _, blockAttributeViewKey := range blockAttributeViewKeys {
 		accessable := false
 		bts := treenode.GetBlockTrees(blockAttributeViewKey.BlockIDs)
 		for _, bt := range bts {
 			passwordID, password := GetPathPasswordByPublishAccess(bt.BoxID, bt.Path, publishAccess)
-			if (password == "" || CheckPublishAuthCookie(c, passwordID, password)) && CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishIgnore) {
+			if (password == "" || CheckPublishAuthCookie(c, passwordID, password)) &&
+				CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishInvisible) &&
+				CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishDisable) {
 				accessable = true
 				break
 			}
 		}
-		if accessable {
-			blockAttributeViewKey.ItemPositions = nil
-			ret = append(ret, blockAttributeViewKey)
+		if !accessable {
+			continue
 		}
+
+		// 仅返回绑定文档可发布访问的行值，避免通过键值接口泄漏绑定在禁止访问文档中的数据库内容
+		var attrView *av.AttributeView
+		filter := &attributeViewPublishAccessFilter{
+			c:               c,
+			publishAccess:   publishAccess,
+			attributeViews:  map[string]*av.AttributeView{},
+			attributeAccess: map[string]bool{},
+			itemAccess:      map[string]map[string]bool{},
+		}
+		blockID := ""
+		if 0 < len(blockAttributeViewKey.BlockIDs) {
+			blockID = blockAttributeViewKey.BlockIDs[0]
+		}
+		attrView, filter.boxID = parseAttributeViewForPublishAccess(blockAttributeViewKey.AvID, blockID)
+		if nil != attrView {
+			filter.attributeViews[attrView.ID] = attrView
+		}
+
+		keyValues := []*av.KeyValues{}
+		for _, sourceKeyValues := range blockAttributeViewKey.KeyValues {
+			itemKeyValues := &av.KeyValues{Key: sourceKeyValues.Key}
+			for _, value := range sourceKeyValues.Values {
+				if !filter.isItemAccessable(attrView, value.BlockID) {
+					// 行绑定的文档对发布读者不可访问，丢弃该行值
+					continue
+				}
+				filteredValue, _ := filter.filterValue(attrView, sourceKeyValues.Key, value, value.BlockID)
+				itemKeyValues.Values = append(itemKeyValues.Values, filteredValue)
+			}
+			if 0 < len(itemKeyValues.Values) {
+				keyValues = append(keyValues, itemKeyValues)
+			}
+		}
+		if 1 > len(keyValues) {
+			// 所有行均不可访问时不返回该数据库键值，避免暴露行是否存在
+			continue
+		}
+
+		ret = append(ret, &BlockAttributeViewKeys{
+			AvID:         blockAttributeViewKey.AvID,
+			AvName:       blockAttributeViewKey.AvName,
+			CustomColors: blockAttributeViewKey.CustomColors,
+			BlockIDs:     blockAttributeViewKey.BlockIDs,
+			KeyValues:    keyValues,
+		})
 	}
 	return
 }
@@ -1090,7 +1378,8 @@ func FilterAttributeViewBacklinksByPublishAccess(c *gin.Context, publishAccess P
 		return
 	}
 
-	publishIgnore := GetDisablePublishAccess(publishAccess)
+	publishInvisible := GetInvisiblePublishAccess(publishAccess)
+	publishDisable := GetDisablePublishAccess(publishAccess)
 	accessibleTargetAvIDs := map[string]bool{}
 	checkedTargetAvIDs := map[string]bool{}
 	cachedBlockTrees := map[string]map[string]*treenode.BlockTree{}
@@ -1102,7 +1391,8 @@ func FilterAttributeViewBacklinksByPublishAccess(c *gin.Context, publishAccess P
 				for _, bt := range treenode.GetBlockTrees(treenode.GetMirrorAttrViewBlockIDs(relation.TargetAvID)) {
 					passwordID, password := GetPathPasswordByPublishAccess(bt.BoxID, bt.Path, publishAccess)
 					if ("" == password || CheckPublishAuthCookie(c, passwordID, password)) &&
-						CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishIgnore) {
+						CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishInvisible) &&
+						CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishDisable) {
 						accessibleTargetAvIDs[relation.TargetAvID] = true
 						break
 					}
@@ -1148,7 +1438,8 @@ func FilterAttributeViewBacklinksByPublishAccess(c *gin.Context, publishAccess P
 			}
 			passwordID, password := GetPathPasswordByPublishAccess(bt.BoxID, bt.Path, publishAccess)
 			if ("" != password && !CheckPublishAuthCookie(c, passwordID, password)) ||
-				!CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishIgnore) {
+				!CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishInvisible) ||
+				!CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishDisable) {
 				continue
 			}
 		}
@@ -1163,6 +1454,10 @@ func FilterBlockInfoByPublishAccess(c *gin.Context, publishAccess PublishAccess,
 	if info == nil {
 		return
 	}
+
+	// 反链块 ID 逐个按发布访问过滤，避免读者据此获知禁止发布、密码保护文档中的引用块
+	ret.RefIDs = FilterRefIDsByPublishAccess(c, publishAccess, ret.RefIDs)
+	ret.RefCount = len(ret.RefIDs)
 
 	publishIgnore := GetDisablePublishAccess(publishAccess)
 	filteredAttrViews := []*AttrView{}
@@ -1189,17 +1484,30 @@ func FilterBlockInfoByPublishAccess(c *gin.Context, publishAccess PublishAccess,
 	ret.IAL[av.NodeAttrNameAvs] = strings.Join(avIDs, ",")
 
 	bt := treenode.GetBlockTree(info.RootID)
-	if bt != nil {
-		passwordID, password := GetPathPasswordByPublishAccess(bt.BoxID, bt.Path, publishAccess)
-		if (password != "" && !CheckPublishAuthCookie(c, passwordID, password)) || !CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishIgnore) {
-			ret.IAL["name"] = ""
-			ret.IAL["alias"] = ""
-			ret.IAL["memo"] = ""
-			ret.IAL["bookmark"] = ""
-			ret.IAL["tags"] = ""
-			ret.RefCount = 0
-			ret.RefIDs = []string{}
+	if nil == bt {
+		// 无法定位文档路径时不给出下级文档数，避免泄漏发布排除文档的数量
+		ret.SubFileCount = 0
+		return
+	}
+
+	// 下级文档数只统计发布可见的文档，与读者可见的文档树口径一致
+	if 0 < ret.SubFileCount {
+		if IsBoxDoc(bt.BoxID, bt.ID) {
+			ret.SubFileCount = BoxDocSubFileCountForPublish(bt.BoxID, publishAccess)
+		} else {
+			ret.SubFileCount = BoxDocSubFileCountForPublishAt(bt.BoxID, bt.Path, publishAccess)
 		}
+	}
+
+	passwordID, password := GetPathPasswordByPublishAccess(bt.BoxID, bt.Path, publishAccess)
+	if (password != "" && !CheckPublishAuthCookie(c, passwordID, password)) || !CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishIgnore) {
+		ret.IAL["name"] = ""
+		ret.IAL["alias"] = ""
+		ret.IAL["memo"] = ""
+		ret.IAL["bookmark"] = ""
+		ret.IAL["tags"] = ""
+		ret.RefCount = 0
+		ret.RefIDs = []string{}
 	}
 	return
 }
@@ -1263,7 +1571,8 @@ func FilterContentByPublishAccessWithStatus(c *gin.Context, publishAccess Publis
 
 func FilterEmbedBlocksByPublishAccess(c *gin.Context, publishAccess PublishAccess, embedBlocks []*EmbedBlock) (ret []*EmbedBlock) {
 	ret = []*EmbedBlock{}
-	publishIgnore := GetDisablePublishAccess(publishAccess)
+	publishInvisible := GetInvisiblePublishAccess(publishAccess)
+	publishDisable := GetDisablePublishAccess(publishAccess)
 	for _, embedBlock := range embedBlocks {
 		if nil == embedBlock || nil == embedBlock.Block {
 			continue
@@ -1271,7 +1580,8 @@ func FilterEmbedBlocksByPublishAccess(c *gin.Context, publishAccess PublishAcces
 
 		block := embedBlock.Block
 		passwordID, password := GetPathPasswordByPublishAccess(block.Box, block.Path, publishAccess)
-		accessible := CheckPathAccessableByPublishIgnore(block.Box, block.Path, publishIgnore) &&
+		accessible := CheckPathAccessableByPublishIgnore(block.Box, block.Path, publishInvisible) &&
+			CheckPathAccessableByPublishIgnore(block.Box, block.Path, publishDisable) &&
 			(password == "" || CheckPublishAuthCookie(c, passwordID, password))
 		if !accessible {
 			// 不返回不可访问的查询结果，避免泄漏结果数量、顺序和访问控制边界。
@@ -1297,18 +1607,15 @@ func FilterPathsByPublishAccess(c *gin.Context, publishAccess PublishAccess, pat
 	publishInvisible := GetInvisiblePublishAccess(publishAccess)
 	publishDisable := GetDisablePublishAccess(publishAccess)
 
-	IDtoPathIndexMap := make(map[string]int)
-	for i, path := range paths {
+	for _, path := range paths {
 		IDs = append(IDs, path.ID)
-		IDtoPathIndexMap[path.ID] = i
 	}
 	bts := treenode.GetBlockTrees(IDs)
-	for _, bt := range bts {
+	for _, path := range paths {
+		bt := bts[path.ID]
 		if bt == nil {
 			continue
 		}
-		pathIndex := IDtoPathIndexMap[bt.ID]
-		path := paths[pathIndex]
 		passwordID, password := GetPathPasswordByPublishAccess(bt.BoxID, bt.Path, publishAccess)
 		if CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishInvisible) &&
 			CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishDisable) &&
@@ -1332,6 +1639,44 @@ func FilterBlocksByPublishAccess(c *gin.Context, publishAccess PublishAccess, bl
 			(c == nil || password == "" || CheckPublishAuthCookie(c, passwordID, password)) {
 			ret = append(ret, block)
 		}
+	}
+	return
+}
+
+// GetPublishAccessSearchExclusion 返回当前读者在全库搜索中不可见的笔记本 ID 和文档 ID 排除集合。
+// 排除来源包括隐藏、禁止发布以及未通过密码验证的发布访问条目，保证搜索计数和分页不泄露这些条目。
+// denyAll 为 true 时当前读者不可见任何内容，调用方应直接返回空结果。
+func GetPublishAccessSearchExclusion(c *gin.Context) (denyAll bool, boxIDs, docIDs []string) {
+	publishAccess := GetPublishAccess()
+	denied := PublishAccess{}
+	denied = append(denied, GetInvisiblePublishAccess(publishAccess)...)
+	denied = append(denied, GetDisablePublishAccess(publishAccess)...)
+	for _, item := range publishAccess {
+		if "" != item.Password && !CheckPublishAuthCookie(c, item.ID, item.Password) {
+			denied = append(denied, item)
+		}
+	}
+
+	boxIDSet := map[string]bool{}
+	docIDSet := map[string]bool{}
+	for _, item := range denied {
+		if publishAccessDenyAllID == item.ID {
+			return true, nil, nil
+		}
+		if !ast.IsNodeIDPattern(item.ID) {
+			continue
+		}
+		if filelock.IsExist(filepath.Join(util.DataDir, item.ID)) {
+			boxIDSet[item.ID] = true
+		} else {
+			docIDSet[item.ID] = true
+		}
+	}
+	for boxID := range boxIDSet {
+		boxIDs = append(boxIDs, boxID)
+	}
+	for docID := range docIDSet {
+		docIDs = append(docIDs, docID)
 	}
 	return
 }
@@ -1374,31 +1719,55 @@ func filterBlockTreesByPublishAccess(c *gin.Context, publishAccess PublishAccess
 	return
 }
 
-func FilterRefDefsByPublishAccess(c *gin.Context, publishAccess PublishAccess, refDefs []*RefDefs) (retRefDefs []*RefDefs, originalRefBlockIDs map[string]string) {
-	retRefDefs = []*RefDefs{}
+func GetPublishedBlockRefsInBox(c *gin.Context, defID, boxID string) ([]*RefDefs, map[string]string) {
+	bt := treenode.GetBlockTreeInBox(defID, boxID)
+	if bt == nil {
+		return []*RefDefs{}, map[string]string{}
+	}
+	publishAccess := GetPublishAccess()
+	invisible := GetInvisiblePublishAccess(publishAccess)
+	disabled := GetDisablePublishAccess(publishAccess)
+	restricted := make(map[string]*PublishAccessItem, len(publishAccess))
+	for _, item := range publishAccess {
+		restricted[item.ID] = item
+	}
+	allowed := func(bt *treenode.BlockTree) bool {
+		if bt == nil || IsEncryptedBoxDeniedByPublishAccess(bt.BoxID) ||
+			!CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, invisible) ||
+			!CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, disabled) {
+			return false
+		}
+		if item := restricted[bt.ID]; item != nil {
+			if item.Disable || !item.Visible || (item.Password != "" && !CheckPublishAuthCookie(c, bt.ID, item.Password)) {
+				return false
+			}
+		}
+		passwordID, password := GetPathPasswordByPublishAccess(bt.BoxID, bt.Path, publishAccess)
+		return password == "" || CheckPublishAuthCookie(c, passwordID, password)
+	}
+	if !allowed(bt) {
+		return []*RefDefs{}, map[string]string{}
+	}
+
+	refDefs := queryBlockRefDefsInBox(bt, bt.BoxID)
 	IDs := []string{}
 	for _, refDef := range refDefs {
 		IDs = append(IDs, refDef.RefID)
 		IDs = append(IDs, refDef.DefIDs...)
 	}
-	IDs = gulu.Str.RemoveDuplicatedElem(IDs)
-	bts := treenode.GetBlockTrees(IDs)
-	bts = filterBlockTreesByPublishAccess(c, publishAccess, bts)
 	visibles := make(map[string]bool)
-	for _, ID := range IDs {
-		visibles[ID] = false
+	for id, refTree := range treenode.GetBlockTrees(gulu.Str.RemoveDuplicatedElem(IDs)) {
+		visibles[id] = allowed(refTree)
 	}
-	for _, bt := range bts {
-		visibles[bt.ID] = true
-	}
+	retRefDefs := []*RefDefs{}
 	for _, refDef := range refDefs {
 		if !visibles[refDef.RefID] {
 			continue
 		}
 		newDefIDs := []string{}
-		for i, defID := range refDef.DefIDs {
+		for _, defID := range refDef.DefIDs {
 			if visibles[defID] {
-				newDefIDs = append(newDefIDs, refDef.DefIDs[i])
+				newDefIDs = append(newDefIDs, defID)
 			}
 		}
 		refDef.DefIDs = newDefIDs
@@ -1406,8 +1775,9 @@ func FilterRefDefsByPublishAccess(c *gin.Context, publishAccess PublishAccess, r
 			retRefDefs = append(retRefDefs, refDef)
 		}
 	}
-	retRefDefs, originalRefBlockIDs = buildBacklinkListItemRefs(retRefDefs)
-	return
+	return buildBacklinkListItemRefsInBox(retRefDefs, bt.BoxID, func(id string) bool {
+		return allowed(treenode.GetBlockTree(id))
+	})
 }
 
 func FilterRefIDsByPublishAccess(c *gin.Context, publishAccess PublishAccess, refIDs []string) (ret []string) {
@@ -1501,51 +1871,17 @@ func FilterGraphByPublishAccess(c *gin.Context, publishAccess PublishAccess, nod
 	return
 }
 
-func FilterTagsByPublishAccess(c *gin.Context, publishAccess PublishAccess, tags *Tags) (ret *Tags) {
-	return filterTagsByPublishAccess(c, publishAccess, tags, sql.QueryTagSpans(""))
-}
-
-func filterTagsByPublishAccess(c *gin.Context, publishAccess PublishAccess, tags *Tags, spans []*sql.Span) (ret *Tags) {
-	publishInvisible := GetInvisiblePublishAccess(publishAccess)
-	publishDisable := GetDisablePublishAccess(publishAccess)
-	labelCounts := make(map[string]int)
-	for _, span := range spans {
-		if !CheckPathAccessableByPublishIgnore(span.Box, span.Path, publishInvisible) ||
-			!CheckPathAccessableByPublishIgnore(span.Box, span.Path, publishDisable) {
-			continue
+func TagPublishVisibility(c *gin.Context, access PublishAccess) func(string, string) bool {
+	invisible := GetInvisiblePublishAccess(access)
+	disabled := GetDisablePublishAccess(access)
+	return func(box, path string) bool {
+		if !CheckPathAccessableByPublishIgnore(box, path, invisible) ||
+			!CheckPathAccessableByPublishIgnore(box, path, disabled) {
+			return false
 		}
-		passwordID, password := GetPathPasswordByPublishAccess(span.Box, span.Path, publishAccess)
-		if password != "" && !CheckPublishAuthCookie(c, passwordID, password) {
-			continue
-		}
-		label := util.UnescapeHTML(span.Content)
-		labelCounts[label] += 1
+		id, password := GetPathPasswordByPublishAccess(box, path, access)
+		return password == "" || CheckPublishAuthCookie(c, id, password)
 	}
-
-	ret = &Tags{}
-	for _, tag := range *tags {
-		tag := reassignTagCounts(tag, labelCounts)
-		if tag != nil {
-			*ret = append(*ret, tag)
-		}
-	}
-	return
-}
-
-func reassignTagCounts(tag *Tag, counts map[string]int) (ret *Tag) {
-	var newChildren Tags
-	for _, child := range tag.Children {
-		child = reassignTagCounts(child, counts)
-		if child != nil {
-			newChildren = append(newChildren, child)
-		}
-	}
-	tag.Children = newChildren
-	tag.Count = counts[tag.Label]
-	if tag.Children == nil && tag.Count == 0 {
-		return nil
-	}
-	return tag
 }
 
 // 发布模式下默认不返回管理员的本地工作状态，新增键只有在确认不含敏感信息后才能加入白名单。
@@ -1561,9 +1897,15 @@ func FilterLocalStorageByPublishAccess(localStorage map[string]any) (ret map[str
 	return
 }
 
+// DocAssetsForPublishAccess 返回发布读者可见的文档资源，属性视图行及其关联、汇总内容按其绑定文档的发布访问过滤。
+func DocAssetsForPublishAccess(c *gin.Context, publishAccess PublishAccess, rootID string, retainQueryStr bool) ([]string, error) {
+	return docAssets(rootID, retainQueryStr, newPublishAccessItemFilter(c, publishAccess))
+}
+
 func FilterAssetContentByPublishAccess(c *gin.Context, publishAccess PublishAccess, assetContent []*AssetContent) (ret []*AssetContent) {
 	publishInvisible := GetInvisiblePublishAccess(publishAccess)
 	publishDisable := GetDisablePublishAccess(publishAccess)
+	itemFilter := newPublishAccessItemFilter(c, publishAccess)
 	validAssets := []string{}
 	bts := treenode.GetBlockTreesByType("d")
 	for _, bt := range bts {
@@ -1571,7 +1913,7 @@ func FilterAssetContentByPublishAccess(c *gin.Context, publishAccess PublishAcce
 		if CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishInvisible) &&
 			CheckPathAccessableByPublishIgnore(bt.BoxID, bt.Path, publishDisable) &&
 			(password == "" || CheckPublishAuthCookie(c, passwordID, password)) {
-			assets, err := DocAssets(bt.ID, false)
+			assets, err := docAssets(bt.ID, false, itemFilter)
 			if err == nil {
 				validAssets = append(validAssets, assets...)
 			}

@@ -1,31 +1,35 @@
 import {isOnlyMeta, writeText} from "../util/compatibility";
-import {focusByRange} from "../util/selection";
-import {openByMobile} from "../../editor/openLink";
+import {focusByRange} from "../util/selectionOffsets";
+import {openLink} from "../../editor/openLink";
 import {showMessage} from "../../dialog/message";
-import {isLocalPath, pathPosix} from "../../util/pathName";
-import {processSiYuanUri} from "../../util/uri";
 import {previewDocImage} from "./image";
 import {getDiagramBlock, previewDiagram} from "./diagram";
 import {needSubscribe} from "../../util/needSubscribe";
 import {Constants} from "../../constants";
-import {getSearch, isMobile} from "../../util/functions";
 /// #if !BROWSER
-import {shell} from "electron";
-import {enhanceRichClipboard, hasRichClipboardImages} from "../util/richClipboard";
+import {
+    enhanceRichClipboard,
+    hasRichClipboardImages,
+    hasRichClipboardMath,
+    hasRichClipboardTables,
+    prepareExternalClipboardHTML,
+} from "../util/richClipboard";
 /// #endif
 /// #if !MOBILE
-import {openAsset, openBy} from "../../editor/util";
 import {getAllModels} from "../../layout/getAll";
 /// #endif
 import {fetchPost} from "../../util/fetch";
 import {processRender} from "../util/processCode";
+import {destroyTabsRender, tabsRender} from "../render/tabsRender";
 import {highlightRender} from "../render/highlightRender";
 import {speechRender} from "../render/speechRender";
 import {avRender} from "../render/av/render";
 import {getPadding} from "../ui/initUI";
 import {hasTopClosestByAttribute} from "../util/hasClosest";
-import {addScriptSync} from "../util/addScript";
 import {prepareWechatCopy, prepareZhihuCopy} from "./platformCopy";
+import {renderWechatMath} from "./wechatMath";
+import {getHostCapabilities} from "../../util/hostCapabilities";
+import {destroyAutoDirection, setAutoDirection} from "../render/autoDirection";
 
 export class Preview {
     public element: HTMLElement;
@@ -44,6 +48,9 @@ export class Preview {
             previewElement.classList.add(protyle.options.classes.preview);
         }
         const actions = protyle.options.preview.actions;
+        if (actions.includes("desktop")) {
+            this.element.dataset.device = "desktop";
+        }
         const actionElement = document.createElement("div");
         actionElement.className = "protyle-preview__action";
         const actionHtml: string[] = [];
@@ -96,24 +103,39 @@ export class Preview {
             const copyElement = document.createElement("div");
             copyElement.appendChild(range.cloneContents());
             const copiedHTML = copyElement.innerHTML;
-            if (!hasRichClipboardImages(copiedHTML)) {
+            const hasImages = hasRichClipboardImages(copiedHTML);
+            const hasMath = hasRichClipboardMath(copiedHTML);
+            const hasTables = hasRichClipboardTables(copiedHTML);
+            if (!hasImages && !hasMath && !hasTables) {
                 return;
             }
+            const clipboardHTML = hasMath || hasTables ?
+                prepareExternalClipboardHTML(copiedHTML) : copiedHTML;
 
             const marker = `<!--siyuan-rich-clipboard='${Lute.NewNodeID()}'-->`;
             const text = selection.toString();
-            const html = marker + copiedHTML;
+            const html = marker + clipboardHTML;
             event.preventDefault();
             event.clipboardData.setData("text/plain", text);
             event.clipboardData.setData("text/html", html);
-            enhanceRichClipboard(text, html, protyle.notebookId, {
-                marker,
-                removeMarker: true,
-            });
+            if (hasImages) {
+                enhanceRichClipboard(text, html, protyle.notebookId, {
+                    marker,
+                    removeMarker: true,
+                });
+            }
         };
         document.addEventListener("copy", this.copyEventHandler);
         /// #endif
 
+        this.element.addEventListener("dblclick", (event) => {
+            const diagramElement = getDiagramBlock((event.target as Element).closest('[data-subtype="plantuml"]') as HTMLElement);
+            if (diagramElement) {
+                previewDiagram(diagramElement);
+                event.stopPropagation();
+                event.preventDefault();
+            }
+        });
         this.element.addEventListener("click", (event) => {
             let target = event.target as HTMLElement;
             while (target && !target.isEqualNode(this.element)) {
@@ -128,39 +150,20 @@ export class Preview {
                         break;
                     }
 
-                    if (isMobile()) {
-                        openByMobile(linkAddress);
-                        event.stopPropagation();
-                        event.preventDefault();
-                        break;
-                    }
                     event.stopPropagation();
                     event.preventDefault();
-                    if (isLocalPath(linkAddress)) {
-                        /// #if !MOBILE
-                        if (isOnlyMeta(event)) {
-                            openBy(linkAddress, "folder");
-                        } else if (event.shiftKey) {
-                            openBy(linkAddress, "app");
-                        } else if (Constants.SIYUAN_ASSETS_EXTS.includes(pathPosix().extname((linkAddress).split("?")[0]))) {
-                            openAsset(protyle.app, linkAddress.split("?page")[0], parseInt(getSearch("page", linkAddress)));
-                        }
-                        /// #endif
-                    } else {
-                        if (processSiYuanUri(protyle.app, linkAddress)) {
-                            break;
-                        }
-                        /// #if !BROWSER
-                        shell.openExternal(linkAddress).catch((e) => {
-                            showMessage(e);
-                        });
-                        /// #else
-                        window.open(linkAddress);
-                        /// #endif
-                    }
+                    openLink(protyle.app, linkAddress, event, isOnlyMeta(event));
                     break;
                 } else if (target.tagName === "IMG") {
-                    previewDocImage((event.target as HTMLElement).getAttribute("src"), protyle.block.rootID);
+                    const diagramElement = getDiagramBlock(target.closest('[data-subtype="plantuml"]') as HTMLElement);
+                    if (diagramElement) {
+                        event.stopPropagation();
+                        event.preventDefault();
+                        return;
+                    }
+                    previewDocImage((event.target as HTMLElement).getAttribute("src"), protyle.block.rootID,
+                        target.getAttribute(Constants.CUSTOM_SY_LIVE_PHOTO) === "1" ?
+                            target.getAttribute(Constants.CUSTOM_SY_LIVE_PHOTO_VIDEO) || "" : "", target);
                     event.stopPropagation();
                     event.preventDefault();
                     break;
@@ -171,6 +174,9 @@ export class Preview {
                             item.classList.remove("protyle-preview__action--current");
                         });
                         target.classList.add("protyle-preview__action--current");
+                        if (["desktop", "tablet", "mobile"].includes(type)) {
+                            this.element.dataset.device = type;
+                        }
                     }
                     const actionCustom = actions.find((w: IPreviewActionCustom) => w?.key === type) as IPreviewActionCustom;
                     if (actionCustom) {
@@ -211,7 +217,7 @@ export class Preview {
                 window.siyuan.mobile.docks.outline?.setCurrentByPreview(nodeElement);
                 /// #endif
                 const diagramElement = getDiagramBlock(nodeElement);
-                if (diagramElement) {
+                if (diagramElement && diagramElement.getAttribute("data-subtype") !== "plantuml") {
                     previewDiagram(diagramElement);
                     event.stopPropagation();
                     event.preventDefault();
@@ -224,6 +230,8 @@ export class Preview {
     }
 
     public destroy() {
+        destroyAutoDirection(this.previewElement);
+        destroyTabsRender(this.previewElement);
         window.clearTimeout(this.mdTimeoutId);
         /// #if !BROWSER
         if (this.copyEventHandler) {
@@ -236,12 +244,19 @@ export class Preview {
     public updatePadding(padding: { left: number, right: number, bottom: number, top: number }) {
         if (!this.element.classList.contains("fn__none") &&
             this.element.querySelector('.protyle-preview__action [data-type="desktop"]')?.classList.contains("protyle-preview__action--current")) {
-            this.previewElement.style.padding = `${padding.top}px ${padding.left}px ${padding.bottom}px ${padding.right}px`;
+            if (this.element.dataset.paddingMode === "responsive") {
+                this.previewElement.style.padding = "";
+                this.previewElement.style.paddingTop = `${padding.top}px`;
+                this.previewElement.style.paddingBottom = `${padding.bottom}px`;
+            } else {
+                this.previewElement.style.padding = `${padding.top}px ${padding.left}px ${padding.bottom}px ${padding.right}px`;
+            }
         }
     }
 
-    public render(protyle: IProtyle) {
+    public render(protyle: IProtyle, callback?: () => void, onError?: () => void) {
         if (this.element.style.display === "none") {
+            callback?.();
             return;
         }
         this.updatePadding(getPadding(protyle));
@@ -249,27 +264,39 @@ export class Preview {
         let loadingElement = this.element.querySelector(".fn__loading");
         if (!loadingElement) {
             this.element.insertAdjacentHTML("beforeend", `<div style="flex-direction: column;" class="fn__loading">
-    <img width="48px" src="/stage/loading-pure.svg">
+    <span class="b3-loading b3-loading--large" aria-hidden="true"></span>
 </div>`);
             loadingElement = this.element.querySelector(".fn__loading");
         }
         this.mdTimeoutId = window.setTimeout(() => {
-            fetchPost("/api/export/preview", {
+            let handled = false;
+            void fetchPost("/api/export/preview", {
                 id: protyle.block.id || protyle.options.blockId || protyle.block.parentID,
             }, response => {
+                handled = true;
+                if (response.code !== 0 || !response.data) {
+                    onError?.();
+                    return;
+                }
                 const oldScrollTop = protyle.preview.previewElement.scrollTop;
-                protyle.preview.previewElement.innerHTML = response.data.html;
+                protyle.preview.previewElement.innerHTML = getHostCapabilities().remoteKernel ?
+                    window.DOMPurify.sanitize(response.data.html) : response.data.html;
                 /// #if MOBILE
                 protyle.preview.previewElement.querySelector(`#${CSS.escape(protyle.block.rootID)}`)
                     ?.classList.add("protyle-preview__title");
                 /// #endif
                 processRender(protyle.preview.previewElement);
+                setAutoDirection(protyle.preview.previewElement, window.siyuan.config.editor.autoDirection);
+                tabsRender(protyle.preview.previewElement, {label: window.siyuan.languages.tabItem,
+                    shown: item => processRender(item)});
                 highlightRender(protyle.preview.previewElement);
-                avRender(protyle.preview.previewElement, protyle);
+                void avRender(protyle.preview.previewElement, protyle).then(() => callback?.(), () => onError?.());
                 speechRender(protyle.preview.previewElement, window.siyuan.config.appearance.lang);
                 protyle.preview.previewElement.scrollTop = oldScrollTop;
                 loadingElement.remove();
-            });
+            }, undefined, () => onError?.()).then(() => {
+                if (!handled) onError?.();
+            }, () => onError?.());
         }, protyle.options.preview.delay);
     }
 
@@ -291,29 +318,9 @@ export class Preview {
     }
 
     private async copyToX(copyElement: HTMLElement, protyle: IProtyle, type?: string) {
-        // fix math render
         if (type === "mp-wechat") {
             this.link2online(copyElement);
-            copyElement.querySelectorAll(".katex-html .base").forEach((item: HTMLElement) => {
-                item.style.display = "initial";
-            });
-            copyElement.querySelectorAll("mjx-container > svg").forEach((item) => {
-                item.setAttribute("width", (parseInt(item.getAttribute("width")) * 8) + "px");
-            });
-            if (typeof window.MathJax === "undefined") {
-                window.MathJax = {
-                    svg: {
-                        fontCache: "none"
-                    },
-                };
-            }
-            await addScriptSync(`${Constants.PROTYLE_CDN}/js/mathjax/tex-svg-full.js`, "protyleMathJaxScript");
-            await window.MathJax.startup.promise;
-            copyElement.querySelectorAll('[data-subtype="math"]').forEach(mathElement => {
-                const node = window.MathJax.tex2svg(Lute.UnEscapeHTMLStr(mathElement.getAttribute("data-content")).trim(), {display: mathElement.tagName === "DIV"});
-                node.querySelector("mjx-assistive-mml").remove();
-                mathElement.innerHTML = node.outerHTML;
-            });
+            await renderWechatMath(copyElement);
             prepareWechatCopy(copyElement, this.previewElement);
         } else if (type === "zhihu") {
             this.link2online(copyElement);

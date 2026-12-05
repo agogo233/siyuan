@@ -1,24 +1,15 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package bazaar
 
 import (
+	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -63,34 +54,177 @@ func ReadInstalledPackageDirs(basePath string) ([]os.DirEntry, error) {
 	return dirs, nil
 }
 
+// PackageDirContainsFile 判断集市包目录中是否递归包含实际文件。
+// 忽略 macOS 自动生成的 .DS_Store，它不代表包内存在有效文件。
+func PackageDirContainsFile(dirPath string) (bool, error) {
+	entries, err := os.ReadDir(dirPath)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && util.IsSystemMetadataFile(entry.Name()) {
+			continue
+		}
+		if !entry.IsDir() {
+			return true, nil
+		}
+		containsFile, readErr := PackageDirContainsFile(filepath.Join(dirPath, entry.Name()))
+		if readErr != nil {
+			return false, readErr
+		}
+		if containsFile {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// installedManifestStamp 用清单文件的大小与修改时间判断解析结果是否仍然有效。
+type installedManifestStamp struct {
+	size    int64
+	modTime int64
+}
+
+// installedManifestCacheEntry 保存已安装包清单的解析结果及其校验信息。
+type installedManifestCacheEntry struct {
+	stamp installedManifestStamp
+	pkg   *Package
+}
+
+var (
+	installedManifestCacheMu sync.RWMutex
+	installedManifestCache   = map[string]map[string]installedManifestCacheEntry{} // 包类型 -> 安装目录 -> 清单解析结果
+	installedManifestReader  = readInstalledPackageManifest                        // 读取入口，便于测试替换
+)
+
+// readInstalledPackageManifest 打开一次清单文件，同时取得修改时间、大小并解析内容，
+// 避免先 stat 再读取时的第二次打开。
+func readInstalledPackageManifest(manifestPath string) (stamp installedManifestStamp, pkg *Package, err error) {
+	file, err := filelock.OpenFile(manifestPath, os.O_RDONLY, 0)
+	if err != nil {
+		return
+	}
+	defer filelock.CloseFile(file)
+
+	info, err := file.Stat()
+	if err != nil {
+		return
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		logging.LogErrorf("read [%s] failed: %s", manifestPath, err)
+		return
+	}
+	if pkg, err = parsePackageJSONData(manifestPath, data); err != nil {
+		return
+	}
+	stamp = installedManifestStamp{size: info.Size(), modTime: info.ModTime().UnixNano()}
+	return
+}
+
+// manifestStampMatches 校验清单是否仍是缓存时的版本，命中路径只打开一次文件取属性。
+func manifestStampMatches(manifestPath string, stamp installedManifestStamp) bool {
+	info, err := os.Stat(manifestPath)
+	if err != nil {
+		return false
+	}
+	return info.Size() == stamp.size && info.ModTime().UnixNano() == stamp.modTime
+}
+
+// LoadInstalledPackageManifest 解析已安装包的清单文件，清单的修改时间与大小未变化时复用上次解析结果。
+// 返回的包是缓存原型的独立副本，调用方可以就地写入展示字段。
+func LoadInstalledPackageManifest(pkgType, installPath, manifestPath string) (pkg *Package, err error) {
+	installedManifestCacheMu.RLock()
+	cached, ok := installedManifestCache[pkgType][installPath]
+	installedManifestCacheMu.RUnlock()
+	if ok && manifestStampMatches(manifestPath, cached.stamp) {
+		return ClonePackage(cached.pkg), nil
+	}
+
+	stamp, parsed, err := installedManifestReader(manifestPath)
+	if nil != err {
+		// 清单缺失或不可读时沿用既有错误，这类情况不写入缓存
+		return nil, err
+	}
+	installedManifestCacheMu.Lock()
+	if nil == installedManifestCache[pkgType] {
+		installedManifestCache[pkgType] = map[string]installedManifestCacheEntry{}
+	}
+	installedManifestCache[pkgType][installPath] = installedManifestCacheEntry{stamp: stamp, pkg: parsed}
+	installedManifestCacheMu.Unlock()
+	return ClonePackage(parsed), nil
+}
+
 // SetInstalledPackageMetadata 设置本地集市包的通用元数据
 func SetInstalledPackageMetadata(pkg *Package, installPath, baseURLPath, pkgType string) bool {
+	clearBazaarPackageRating(pkg)
+	pkg.InstallTime, pkg.UpdateTime = getPackageTimes(pkgType, pkg.Name, installPath)
+	pkg.RepoRef = getPackageRepoRef(pkgType, pkg.Name)
+	cacheVersion := installedPackageCacheVersion(pkg)
 	if pkg.InvalidReason != "" {
 		pkg.PreferredName = pkg.Name
 		pkg.Installed = true
-		pkg.InstallTime, pkg.UpdateTime = getPackageTimes(pkgType, pkg.Name, installPath)
 		pkg.HInstallDate = time.UnixMilli(pkg.InstallTime).Format("2006-01-02")
 		return true
 	}
 
 	// 展示信息
-	pkg.IconURL = baseURLPath + "icon.png"
-	pkg.PreviewURL = baseURLPath + "preview.png"
+	pkg.IconURL = installedPackageImageURL(installPath, baseURLPath, packageImageName(pkg.Icon, "icon.png"), cacheVersion)
+	pkg.PreviewURL = installedPackageImageURL(installPath, baseURLPath, packageImageName(pkg.Preview, "preview.png"), cacheVersion)
 	pkg.PreferredName = GetPreferredLocaleString(pkg.DisplayName, pkg.Name)
 	pkg.PreferredDesc = GetPreferredLocaleString(pkg.Description, "")
-	pkg.PreferredReadme = getInstalledPackageREADME(installPath, baseURLPath, pkg.Readme)
+	sourceRepoURL, sourceRepoRef := getPackageSource(pkgType, pkg.Name)
+	pkg.PreferredReadme = getInstalledPackageREADME(installPath, baseURLPath, sourceRepoURL, sourceRepoRef,
+		cacheVersion, pkg.Readme)
 	pkg.PreferredFunding = getPreferredFunding(pkg.Funding)
 
 	// 安装状态
 	pkg.Installed = true
 	pkg.DisallowInstall = isBelowRequiredAppVersion(pkg)
-	pkg.RepoURL = pkg.URL
+	// 清单中的 URL 字段不可信，仅展示 http/https 链接，防止注入 javascript: 等伪协议
+	if util.IsNetworkIconURL(pkg.URL) {
+		pkg.RepoURL = pkg.URL
+	} else {
+		pkg.RepoURL = ""
+	}
 
-	// 安装信息
-	pkg.InstallTime, pkg.UpdateTime = getPackageTimes(pkgType, pkg.Name, installPath)
 	pkg.HInstallDate = time.UnixMilli(pkg.InstallTime).Format("2006-01-02")
 
 	return true
+}
+
+// RefreshInstalledPackageREADME 使用已确认的在线版本来源重新渲染本地 README。
+func RefreshInstalledPackageREADME(pkg *Package, installPath, baseURLPath, repoURL, repoRef string) {
+	if pkg == nil {
+		return
+	}
+	repoURL, repoRef = normalizeGitHubPackageSource(repoURL, repoRef)
+	if repoURL == "" || repoRef == "" {
+		return
+	}
+	pkg.PreferredReadme = getInstalledPackageREADME(installPath, baseURLPath, repoURL, repoRef,
+		installedPackageCacheVersion(pkg), pkg.Readme)
+	pkg.RepoRef = repoRef
+}
+
+func installedPackageCacheVersion(pkg *Package) int64 {
+	ret := max(pkg.UpdateTime, pkg.InstallTime)
+	return ret
+}
+
+func installedPackageImageURL(installPath, baseURLPath, imageName string, cacheVersion int64) string {
+	if !isSupportedPackageImageName(imageName) {
+		return ""
+	}
+	info, err := os.Stat(filepath.Join(installPath, imageName))
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	ret := baseURLPath + url.PathEscape(imageName)
+	if cacheVersion > 0 {
+		ret += "?v=" + strconv.FormatInt(cacheVersion, 10)
+	}
+	return ret
 }
 
 // GetInstalledPackageSize 获取本地集市包的安装大小，结果缓存一分钟
@@ -130,14 +264,55 @@ func GetInstalledPackageSize(pkgType, packageName, installPath string) (size int
 	return
 }
 
-// RemoveInstalledPackageSizeCache 删除本地集市包的安装大小缓存
-func RemoveInstalledPackageSizeCache(pkgType, packageName string) {
+// InvalidateInstalledPackageSizeCache 删除本地集市包的安装大小缓存
+func InvalidateInstalledPackageSizeCache(pkgType, packageName string) {
 	cacheKey := pkgType + ":" + packageName
 	installSizeCacheMu.Lock()
 	delete(installSizeCache, cacheKey)
 	installSizeVersion[cacheKey]++
 	installSizeCacheMu.Unlock()
 	installSizeFlight.Forget(cacheKey)
+}
+
+// InvalidateInstalledPackageManifestCache 丢弃指定包的清单缓存，供安装或卸载后立即生效。
+func InvalidateInstalledPackageManifestCache(pkgType, packageName string) {
+	layout, ok := GetPackageLayout(pkgType)
+	if !ok {
+		return
+	}
+	installedManifestCacheMu.Lock()
+	defer installedManifestCacheMu.Unlock()
+	delete(installedManifestCache[pkgType], filepath.Join(layout.BasePath, packageName))
+}
+
+// RetainInstalledPackageCaches 只保留本次扫描到的安装目录，卸载后的派生缓存不再驻留。
+func RetainInstalledPackageCaches(pkgType string, installPaths []string) {
+	installedManifestCacheMu.Lock()
+	cached := installedManifestCache[pkgType]
+	if nil != cached {
+		keep := make(map[string]struct{}, len(installPaths))
+		for _, installPath := range installPaths {
+			keep[installPath] = struct{}{}
+		}
+		for installPath := range cached {
+			if _, ok := keep[installPath]; !ok {
+				delete(cached, installPath)
+			}
+		}
+	}
+	installedManifestCacheMu.Unlock()
+	if layout, ok := GetPackageLayout(pkgType); ok {
+		retainInstalledPackageReadmeCache(filepath.Clean(layout.BasePath), installPaths)
+	}
+}
+
+// InvalidateInstalledPackageCaches 在安装、卸载或外观同步后丢弃该包的全部派生缓存。
+func InvalidateInstalledPackageCaches(pkgType, packageName string) {
+	InvalidateInstalledPackageSizeCache(pkgType, packageName)
+	InvalidateInstalledPackageManifestCache(pkgType, packageName)
+	if layout, ok := GetPackageLayout(pkgType); ok {
+		InvalidateInstalledPackageReadmeCache(filepath.Join(layout.BasePath, packageName))
+	}
 }
 
 // Add marketplace package config item `minAppVersion` https://github.com/siyuan-note/siyuan/issues/8330
@@ -166,8 +341,10 @@ type BazaarInfo struct {
 
 // PackageInfo 集市包的持久化信息
 type PackageInfo struct {
-	InstallTime int64 `json:"installTime"` // 安装时间戳（毫秒）
-	UpdateTime  int64 `json:"updateTime"`  // 更新时间戳（毫秒）
+	InstallTime int64  `json:"installTime"` // 安装时间戳（毫秒）
+	UpdateTime  int64  `json:"updateTime"`  // 更新时间戳（毫秒）
+	RepoURL     string `json:"repoURL,omitempty"`
+	RepoRef     string `json:"repoRef,omitempty"`
 }
 
 var (
@@ -259,8 +436,10 @@ func saveBazaarInfo() {
 }
 
 // recordPackageOperationTime 记录集市包的首次安装时间或最近更新时间
-func recordPackageOperationTime(pkgType, pkgName string, operationTime, fallbackInstallTime time.Time, update bool) {
+func recordPackageOperationTime(pkgType, pkgName string, operationTime, fallbackInstallTime time.Time, update bool,
+	repoURL, repoRef string) {
 	getBazaarInfo()
+	repoURL, repoRef = normalizeGitHubPackageSource(repoURL, repoRef)
 
 	bazaarInfoCacheLock.Lock()
 	defer bazaarInfoCacheLock.Unlock()
@@ -291,7 +470,27 @@ func recordPackageOperationTime(pkgType, pkgName string, operationTime, fallback
 		p.InstallTime = operationTime.UnixMilli()
 		p.UpdateTime = 0
 	}
+	p.RepoURL = repoURL
+	p.RepoRef = repoRef
 	saveBazaarInfo()
+}
+
+func getPackageSource(pkgType, pkgName string) (repoURL, repoRef string) {
+	getBazaarInfo()
+	bazaarInfoCacheLock.RLock()
+	defer bazaarInfoCacheLock.RUnlock()
+	if bazaarInfoCache == nil || bazaarInfoCache.Packages[pkgType] == nil {
+		return
+	}
+	if info := bazaarInfoCache.Packages[pkgType][pkgName]; info != nil {
+		return normalizeGitHubPackageSource(info.RepoURL, info.RepoRef)
+	}
+	return
+}
+
+func getPackageRepoRef(pkgType, pkgName string) string {
+	_, repoRef := getPackageSource(pkgType, pkgName)
+	return repoRef
 }
 
 // ensurePackageInstallTime 在没有首次安装时间时进行初始化

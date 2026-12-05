@@ -1,18 +1,6 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package model
 
@@ -20,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,8 +18,10 @@ import (
 	"github.com/emirpasic/gods/sets/hashset"
 	"github.com/siyuan-note/logging"
 	"github.com/siyuan-note/siyuan/kernel/bazaar"
+	"github.com/siyuan-note/siyuan/kernel/conf"
 	"github.com/siyuan-note/siyuan/kernel/util"
 	"golang.org/x/mod/semver"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -57,28 +48,17 @@ func getPackageInstallPath(pkgType, packageName string) (string, string, error) 
 		return "", "", errors.New("invalid package name")
 	}
 
-	var baseDir, jsonFileName string
-	switch pkgType {
-	case "plugins":
-		baseDir, jsonFileName = filepath.Join(util.DataDir, "plugins"), "plugin.json"
-	case "themes":
-		baseDir, jsonFileName = util.ThemesPath, "theme.json"
-	case "icons":
-		baseDir, jsonFileName = util.IconsPath, "icon.json"
-	case "templates":
-		baseDir, jsonFileName = filepath.Join(util.DataDir, "templates"), "template.json"
-	case "widgets":
-		baseDir, jsonFileName = filepath.Join(util.DataDir, "widgets"), "widget.json"
-	default:
+	layout, ok := bazaar.GetPackageLayout(pkgType)
+	if !ok {
 		logging.LogErrorf("invalid package type: %s", pkgType)
 		return "", "", errors.New("invalid package type")
 	}
 
-	installPath := filepath.Join(baseDir, packageName)
-	if !gulu.File.IsSubPath(baseDir, installPath) {
+	installPath := filepath.Join(layout.BasePath, packageName)
+	if !gulu.File.IsSubPath(layout.BasePath, installPath) {
 		return "", "", errors.New("invalid package name")
 	}
-	return installPath, jsonFileName, nil
+	return installPath, layout.Manifest, nil
 }
 
 // installMeta 记录安装前后的状态，供安装后处理使用
@@ -100,25 +80,45 @@ type ThemeInstallOptions struct {
 
 // LocalBazaarPackageInstallResult 描述本地集市包的识别和安装结果。
 type LocalBazaarPackageInstallResult struct {
-	PackageType   string `json:"packageType"`
-	PackageName   string `json:"packageName"`
-	MinAppVersion string `json:"minAppVersion,omitempty"`
-	Updated       bool   `json:"updated"`
+	PackageType       string `json:"packageType"`
+	PackageName       string `json:"packageName"`
+	MinAppVersion     string `json:"minAppVersion,omitempty"`
+	Updated           bool   `json:"updated"`
+	PackageHash       string `json:"packageHash,omitempty"`
+	InstalledRevision string `json:"installedRevision,omitempty"`
+	PreviousRevision  string `json:"previousRevision,omitempty"`
+}
+
+// LocalBazaarInstallOptions 保留旧调用形式，官方受管制品由工具层要求同时绑定这两个摘要。
+type LocalBazaarInstallOptions struct {
+	ExpectedPackageHash       string
+	ExpectedInstalledRevision string
+	Context                   context.Context
+	Recheck                   func() error
 }
 
 var (
 	ErrLocalBazaarPackageExists       = errors.New("marketplace package already exists")
 	ErrLocalBazaarPackageIncompatible = errors.New("marketplace package is incompatible")
-	localBazaarInstallLock            sync.Mutex
+	localBazaarInstallLock            = semaphore.NewWeighted(1)
 )
 
-// updatePackages 更新一组集市包；同类型批量更新时，安装后处理只执行一次
-func updatePackages(packages []*UpdatedPackage, pkgType string, successCount, failedCount *int, planned int) {
+var installBazaarUpdate = installBazaarPackageContext
+
+// updatePackages 更新一组集市包；同类型批量更新时，安装后处理只执行一次。
+func updatePackages(ctx context.Context, packages []*UpdatedPackage, pkgType string, successCount, failedCount *int, planned int) error {
 	items := make([]batchInstallItem, 0, len(packages))
+	defer func() { finishInstall(pkgType, items, nil, true) }()
 	for _, updated := range packages {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		pkg := updated.Available
-		meta, err := installBazaarPackage(pkgType, pkg.RepoURL, pkg.RepoHash, pkg.Name)
+		meta, err := installBazaarUpdate(ctx, pkgType, pkg.RepoURL, pkg.RepoHash, pkg.RepoRef, pkg.Name)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			logging.LogErrorf("update %s [%s] failed: %s", pkgType, pkg.Name, err)
 			util.PushErrMsg(fmt.Sprintf(Conf.language(238), pkg.Name), 5000)
 			*failedCount++
@@ -128,7 +128,7 @@ func updatePackages(packages []*UpdatedPackage, pkgType string, successCount, fa
 		*successCount++
 		util.PushEndlessProgress(fmt.Sprintf(Conf.language(236), *successCount+*failedCount, planned, pkg.Name))
 	}
-	finishInstall(pkgType, items, nil, true)
+	return ctx.Err()
 }
 
 // filterUpdatableBazaarPackages 过滤出允许更新的集市包
@@ -144,12 +144,33 @@ func filterUpdatableBazaarPackages(packages []*UpdatedPackage) (updatable []*Upd
 	return
 }
 
-// BatchUpdatePackages 更新所有集市包
-func BatchUpdatePackages(frontend string) error {
+// excludeBazaarBatchPackages 仅影响批量更新，保留单项更新和更新提示。
+func excludeBazaarBatchPackages(packages []*UpdatedPackage, excluded map[string]bool) []*UpdatedPackage {
+	result := make([]*UpdatedPackage, 0, len(packages))
+	for _, pkg := range packages {
+		if pkg.Installed != nil && excluded[pkg.Installed.Name] {
+			continue
+		}
+		result = append(result, pkg)
+	}
+	return result
+}
+
+// BatchUpdatePackagesContext 取消时保留已提交的包，并停止当前下载和后续更新。
+func BatchUpdatePackagesContext(ctx context.Context, frontend string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	plugins, widgets, icons, themes, templates, err := GetUpdatedPackages(frontend)
 	if err != nil {
 		return err
 	}
+	excluded := Conf.Bazaar.Load().BatchUpdateExcluded
+	plugins = excludeBazaarBatchPackages(plugins, excluded["plugins"])
+	themes = excludeBazaarBatchPackages(themes, excluded["themes"])
+	widgets = excludeBazaarBatchPackages(widgets, excluded["widgets"])
+	icons = excludeBazaarBatchPackages(icons, excluded["icons"])
+	templates = excludeBazaarBatchPackages(templates, excluded["templates"])
 	unmetRequirementCount := 0
 	var count int
 	plugins, count = filterUpdatableBazaarPackages(plugins)
@@ -171,11 +192,14 @@ func BatchUpdatePackages(frontend string) error {
 	defer util.PushClearProgress()
 	successCount := 0
 	failedCount := 0
-	updatePackages(plugins, "plugins", &successCount, &failedCount, planned)
-	updatePackages(themes, "themes", &successCount, &failedCount, planned)
-	updatePackages(icons, "icons", &successCount, &failedCount, planned)
-	updatePackages(templates, "templates", &successCount, &failedCount, planned)
-	updatePackages(widgets, "widgets", &successCount, &failedCount, planned)
+	for _, group := range []struct {
+		packages []*UpdatedPackage
+		typeName string
+	}{{plugins, "plugins"}, {themes, "themes"}, {icons, "icons"}, {templates, "templates"}, {widgets, "widgets"}} {
+		if err = updatePackages(ctx, group.packages, group.typeName, &successCount, &failedCount, planned); err != nil {
+			return err
+		}
+	}
 
 	util.PushMsg(fmt.Sprintf(Conf.language(237), successCount, failedCount, unmetRequirementCount), 5000)
 	return nil
@@ -247,51 +271,66 @@ func buildUpdatedPackages(installedPackages []*bazaar.Package, bazaarPackagesMap
 	return
 }
 
-func packageDirContainsFile(dirPath string) (bool, error) {
-	entries, err := os.ReadDir(dirPath)
-	if err != nil {
-		return false, err
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			return true, nil
-		}
-		containsFile, readErr := packageDirContainsFile(filepath.Join(dirPath, entry.Name()))
-		if readErr != nil {
-			return false, readErr
-		}
-		if containsFile {
-			return true, nil
-		}
-	}
-	return false, nil
+// installedPackageScan 保存一次本地集市包扫描的结果，供同一轮刷新的并发请求复用
+type installedPackageScan struct {
+	infos             []installedPackageInfo
+	basePath          string
+	baseURLPathPrefix string
+	err               error
 }
 
-// GetInstalledPackageInfos 获取本地集市包信息，并返回路径相关字段供调用方复用
+var installedPackageInfosFlight singleflight.Group
+var installedPackageScanFunc = scanInstalledPackageInfos // 扫描入口，便于测试替换
+
+// GetInstalledPackageInfos 获取本地集市包信息，并返回路径相关字段供调用方复用。
+// 同一轮刷新里已下载、在线集市和更新检查会并发进入，这里合并为一次目录扫描与清单解析。
 func GetInstalledPackageInfos(pkgType string) (installedPackageInfos []installedPackageInfo, basePath, baseURLPathPrefix string, err error) {
-	var jsonFileName string
-	switch pkgType {
-	case "plugins":
-		basePath, jsonFileName, baseURLPathPrefix = filepath.Join(util.DataDir, "plugins"), "plugin.json", "/plugins/"
-	case "themes":
-		basePath, jsonFileName, baseURLPathPrefix = util.ThemesPath, "theme.json", "/appearance/themes/"
-	case "icons":
-		basePath, jsonFileName, baseURLPathPrefix = util.IconsPath, "icon.json", "/appearance/icons/"
-	case "templates":
-		basePath, jsonFileName, baseURLPathPrefix = filepath.Join(util.DataDir, "templates"), "template.json", "/templates/"
-	case "widgets":
-		basePath, jsonFileName, baseURLPathPrefix = filepath.Join(util.DataDir, "widgets"), "widget.json", "/widgets/"
-	default:
+	v, _, _ := installedPackageInfosFlight.Do("installedPackageInfos:"+pkgType, func() (any, error) {
+		return installedPackageScanFunc(pkgType), nil
+	})
+	scan := v.(installedPackageScan)
+	return cloneInstalledPackageInfos(scan.infos), scan.basePath, scan.baseURLPathPrefix, scan.err
+}
+
+// cloneInstalledPackageInfos 为每个调用方复制包对象，避免并发请求就地写入展示字段时互相影响。
+func cloneInstalledPackageInfos(infos []installedPackageInfo) []installedPackageInfo {
+	if nil == infos {
+		return nil
+	}
+	ret := make([]installedPackageInfo, len(infos))
+	for i, info := range infos {
+		ret[i] = installedPackageInfo{Pkg: bazaar.ClonePackage(info.Pkg), DirName: info.DirName}
+	}
+	return ret
+}
+
+func installPathsOf(basePath string, entries []os.DirEntry) []string {
+	ret := make([]string, len(entries))
+	for i, entry := range entries {
+		ret[i] = filepath.Join(basePath, entry.Name())
+	}
+	return ret
+}
+
+// scanInstalledPackageInfos 执行一次目录扫描，清单未变化时复用上次解析结果
+func scanInstalledPackageInfos(pkgType string) (scan installedPackageScan) {
+	layout, ok := bazaar.GetPackageLayout(pkgType)
+	if !ok {
 		logging.LogErrorf("invalid package type: %s", pkgType)
-		err = errors.New("invalid package type")
+		scan.err = errors.New("invalid package type")
 		return
 	}
+	scan.basePath, scan.baseURLPathPrefix = layout.BasePath, layout.URLPath
+	jsonFileName := layout.Manifest
 
-	dirs, err := bazaar.ReadInstalledPackageDirs(basePath)
+	dirs, err := bazaar.ReadInstalledPackageDirs(scan.basePath)
 	if err != nil {
 		logging.LogWarnf("read %s folder failed: %s", pkgType, err)
+		scan.err = err
 		return
 	}
+	// 目录列表是缓存的存活范围，卸载后对应清单不再驻留
+	bazaar.RetainInstalledPackageCaches(pkgType, installPathsOf(scan.basePath, dirs))
 	if len(dirs) == 0 {
 		return
 	}
@@ -320,24 +359,24 @@ func GetInstalledPackageInfos(pkgType string) (installedPackageInfos []installed
 
 	for _, dir := range dirs {
 		dirName := dir.Name()
-		installPath := filepath.Join(basePath, dirName)
+		installPath := filepath.Join(scan.basePath, dirName)
 		if strings.HasPrefix(dirName, ".siyuan-package-install-") {
 			continue
 		}
-		pkg, parseErr := bazaar.ParsePackageJSON(filepath.Join(installPath, jsonFileName))
+		pkg, parseErr := bazaar.LoadInstalledPackageManifest(pkgType, installPath, filepath.Join(installPath, jsonFileName))
 		if nil != parseErr || nil == pkg {
 			if pkgType == "templates" && errors.Is(parseErr, os.ErrNotExist) {
 				continue
 			}
 			reason := bazaar.PackageInvalidReasonInvalidManifest
 			if errors.Is(parseErr, os.ErrNotExist) {
-				containsFile, readErr := packageDirContainsFile(installPath)
+				containsFile, readErr := bazaar.PackageDirContainsFile(installPath)
 				if readErr == nil && !containsFile {
 					continue
 				}
 				reason = bazaar.PackageInvalidReasonMissingManifest
 			}
-			installedPackageInfos = append(installedPackageInfos, installedPackageInfo{
+			scan.infos = append(scan.infos, installedPackageInfo{
 				Pkg:     &bazaar.Package{Name: dirName, InvalidReason: reason},
 				DirName: dirName,
 			})
@@ -350,7 +389,7 @@ func GetInstalledPackageInfos(pkgType string) (installedPackageInfos []installed
 			}
 			pkg = &bazaar.Package{Name: dirName, InvalidReason: reason}
 		}
-		installedPackageInfos = append(installedPackageInfos, installedPackageInfo{Pkg: pkg, DirName: dirName})
+		scan.infos = append(scan.infos, installedPackageInfo{Pkg: pkg, DirName: dirName})
 	}
 	return
 }
@@ -369,7 +408,13 @@ func GetInstalledPackages(pkgType, frontend, keyword string) (installedPackages 
 	return v.([]*bazaar.Package)
 }
 
+func installedPackageBaseURLPath(prefix, packageName string) string {
+	return prefix + url.PathEscape(packageName) + "/"
+}
+
 func getInstalledPackages0(pkgType, frontend, keyword string) (installedPackages []*bazaar.Package) {
+	confAppearanceSnapshot := Conf.LoadAppearance()
+
 	installedPackages = []*bazaar.Package{}
 
 	installedInfos, basePath, baseURLPathPrefix, err := GetInstalledPackageInfos(pkgType)
@@ -383,8 +428,11 @@ func getInstalledPackages0(pkgType, frontend, keyword string) (installedPackages
 
 	for _, info := range installedInfos {
 		pkg := info.Pkg
+		if pkgType == "plugins" {
+			setPluginStorageData(pkg, info.DirName)
+		}
 		installPath := filepath.Join(basePath, info.DirName)
-		baseURLPath := baseURLPathPrefix + info.DirName + "/"
+		baseURLPath := installedPackageBaseURLPath(baseURLPathPrefix, info.DirName)
 		// 设置本地集市包的通用元数据
 		if !bazaar.SetInstalledPackageMetadata(pkg, installPath, baseURLPath, pkgType) {
 			continue
@@ -409,12 +457,13 @@ func getInstalledPackages0(pkgType, frontend, keyword string) (installedPackages
 			petal := getPetalByName(pkg.Name, petals)
 			if nil != petal {
 				pkg.Enabled = new(petal.Enabled)
+				pkg.UserDisabledInPublish = new(petal.UserDisabledInPublish)
 			}
 		case "themes":
 			pkg.InstalledIncompatible = new(bazaar.IsIncompatibleTheme(pkg, frontend))
-			pkg.Current = pkg.Name == Conf.Appearance.ThemeDark || pkg.Name == Conf.Appearance.ThemeLight
+			pkg.Current = pkg.Name == confAppearanceSnapshot.ThemeDark || pkg.Name == confAppearanceSnapshot.ThemeLight
 		case "icons":
-			pkg.Current = pkg.Name == Conf.Appearance.Icon
+			pkg.Current = pkg.Name == confAppearanceSnapshot.Icon
 		}
 	}
 	return
@@ -463,16 +512,55 @@ func GetBazaarPackageDetail(pkgType, packageName, frontend string) (installed, a
 	available.Installed = true
 	available.Outdated = 0 > semver.Compare("v"+installed.Version, "v"+available.Version)
 	available.Current = installed.Current
+	refreshInstalledPackageREADME(pkgType, installed, available)
 	return
+}
+
+func refreshInstalledPackageREADME(pkgType string, installed, available *bazaar.Package) {
+	if installed == nil || available == nil || installed.Version != available.Version || available.RepoRef == "" {
+		return
+	}
+	installedInfos, basePath, baseURLPathPrefix, err := GetInstalledPackageInfos(pkgType)
+	if err != nil {
+		return
+	}
+	for _, info := range installedInfos {
+		if info.Pkg.InvalidReason != "" || info.Pkg.Name != installed.Name {
+			continue
+		}
+		installPath := filepath.Join(basePath, info.DirName)
+		baseURLPath := installedPackageBaseURLPath(baseURLPathPrefix, info.DirName)
+		bazaar.RefreshInstalledPackageREADME(installed, installPath, baseURLPath, available.RepoURL, available.RepoRef)
+		return
+	}
 }
 
 // GetBazaarPackages 获取在线集市包列表
 func GetBazaarPackages(pkgType, frontend, keyword string) (bazaarPackages []*bazaar.Package) {
 	bazaarPackages = bazaar.GetBazaarPackages(pkgType, frontend)
+	return enrichBazaarPackages(bazaarPackages, pkgType, keyword)
+}
+
+// GetBazaarPackagesWithError 获取在线集市包，并保留网络错误供工具调用方区分空列表与请求失败。
+func GetBazaarPackagesWithError(pkgType, frontend, keyword string) ([]*bazaar.Package, error) {
+	packages, err := bazaar.GetBazaarPackagesMap(pkgType, frontend)
+	if err != nil {
+		return nil, err
+	}
+	list := make([]*bazaar.Package, 0, len(packages))
+	for _, pkg := range packages {
+		list = append(list, pkg)
+	}
+	return enrichBazaarPackages(list, pkgType, keyword), nil
+}
+
+func enrichBazaarPackages(bazaarPackages []*bazaar.Package, pkgType, keyword string) []*bazaar.Package {
+	confAppearanceSnapshot := Conf.LoadAppearance()
+
 	bazaarPackages = bazaar.FilterPackages(bazaarPackages, keyword)
 	installedInfos, _, _, err := GetInstalledPackageInfos(pkgType)
 	if err != nil {
-		return
+		return bazaarPackages
 	}
 	installedMap := make(map[string]*bazaar.Package, len(installedInfos))
 	for _, info := range installedInfos {
@@ -490,12 +578,12 @@ func GetBazaarPackages(pkgType, frontend, keyword string) (bazaarPackages []*baz
 		pkg.Outdated = 0 > semver.Compare("v"+installedPkg.Version, "v"+pkg.Version)
 		switch pkgType {
 		case "themes":
-			pkg.Current = pkg.Name == Conf.Appearance.ThemeDark || pkg.Name == Conf.Appearance.ThemeLight
+			pkg.Current = pkg.Name == confAppearanceSnapshot.ThemeDark || pkg.Name == confAppearanceSnapshot.ThemeLight
 		case "icons":
-			pkg.Current = pkg.Name == Conf.Appearance.Icon
+			pkg.Current = pkg.Name == confAppearanceSnapshot.Icon
 		}
 	}
-	return
+	return bazaarPackages
 }
 
 func GetBazaarPackageREADME(ctx context.Context, repoURL, repoHash, pkgType string) (ret string) {
@@ -503,8 +591,8 @@ func GetBazaarPackageREADME(ctx context.Context, repoURL, repoHash, pkgType stri
 	return
 }
 
-// installBazaarPackage 下载并安装集市包
-func installBazaarPackage(pkgType, repoURL, repoHash, packageName string) (meta installMeta, err error) {
+// installBazaarPackageContext 下载并安装集市包，在提交前响应取消。
+func installBazaarPackageContext(ctx context.Context, pkgType, repoURL, repoHash, repoRef, packageName string) (meta installMeta, err error) {
 	installPath, jsonFileName, err := getPackageInstallPath(pkgType, packageName)
 	if err != nil {
 		return
@@ -513,9 +601,17 @@ func installBazaarPackage(pkgType, repoURL, repoHash, packageName string) (meta 
 	installedPkg, parseErr := bazaar.ParsePackageJSON(filepath.Join(installPath, jsonFileName))
 	meta.update = parseErr == nil && installedPkg != nil && installedPkg.Name == packageName
 
-	err = bazaar.InstallPackage(repoURL, repoHash, installPath, Conf.System.ID, pkgType, packageName, meta.update)
+	if pkgType == "templates" {
+		if err = InvalidateTemplateHTTPFilePath(installPath); err != nil {
+			return
+		}
+	}
+	options := bazaar.PackageInstallOptions{Context: ctx}
+	_, err = bazaar.InstallPackageWithOptions(repoURL, repoHash, repoRef, installPath, Conf.System.Load().ID, pkgType, packageName, meta.update, options)
 	if err != nil {
 		err = fmt.Errorf(Conf.Language(46), packageName, err)
+	} else {
+		IncSyncIfNeeded(installPath)
 	}
 	return
 }
@@ -548,58 +644,78 @@ func finishInstall(pkgType string, items []batchInstallItem, themeOptions *Theme
 			}
 		}
 		if 0 < reloadPluginSet.Size() {
-			PushReloadPlugin(nil, nil, reloadPluginSet, nil, "")
+			PushReloadPlugin(nil, nil, reloadPluginSet, nil, "", "")
 		}
 	case "themes":
 		for _, item := range items {
 			if !item.meta.update && nil != themeOptions {
 				// 新安装主题时才自动切换 https://github.com/siyuan-note/siyuan/issues/4966
-				applied := false
-				theme, err := bazaar.ParsePackageJSON(filepath.Join(util.ThemesPath, item.name, "theme.json"))
-				if nil == err && nil != theme && nil != theme.Modes {
-					for _, mode := range *theme.Modes {
-						switch mode {
-						case "light":
-							Conf.Appearance.ThemeLight = item.name
-							applied = true
-						case "dark":
-							Conf.Appearance.ThemeDark = item.name
-							applied = true
+				theme, err := bazaar.ParsePackageJSON(filepath.Join(util.AppearancePackagePath("themes", item.name), "theme.json"))
+				themeJS := gulu.File.IsExist(filepath.Join(util.AppearancePackagePath("themes", item.name), "theme.js"))
+				UpdateAppearanceConf(func(appearance *conf.Appearance) {
+					applied := false
+					if nil == err && nil != theme && nil != theme.Modes {
+						for _, mode := range *theme.Modes {
+							switch mode {
+							case "light":
+								appearance.ThemeLight = item.name
+								applied = true
+							case "dark":
+								appearance.ThemeDark = item.name
+								applied = true
+							}
 						}
 					}
-				}
-				if !applied {
-					if 0 == themeOptions.Mode {
-						Conf.Appearance.ThemeLight = item.name
-					} else {
-						Conf.Appearance.ThemeDark = item.name
+					if !applied {
+						if 0 == themeOptions.Mode {
+							appearance.ThemeLight = item.name
+						} else {
+							appearance.ThemeDark = item.name
+						}
 					}
-				}
-				Conf.Appearance.Mode = themeOptions.Mode
-				Conf.Appearance.ModeOS = themeOptions.ModeOS
-				Conf.Appearance.ThemeJS = gulu.File.IsExist(filepath.Join(util.ThemesPath, item.name, "theme.js"))
-				Conf.Save()
+					appearance.Mode = themeOptions.Mode
+					appearance.ModeOS = themeOptions.ModeOS
+					appearance.ThemeJS = themeJS
+				})
 			}
 		}
-		InitAppearance()
-		WatchThemes()
-		util.BroadcastByType("main", "setAppearance", 0, "", Conf.Appearance)
+		var names []string
+		for _, item := range items {
+			names = append(names, item.name)
+		}
+		refreshAppearancePackages(names, nil)
 	case "icons":
 		for _, item := range items {
 			if !item.meta.update && applyNewAppearance {
 				// 新安装图标时才自动切换
-				Conf.Appearance.Icon = item.name
-				Conf.Save()
+				UpdateAppearanceConf(func(appearance *conf.Appearance) { appearance.Icon = item.name })
 			}
 		}
-		InitAppearance()
-		util.BroadcastByType("main", "setAppearance", 0, "", Conf.Appearance)
+		var names []string
+		for _, item := range items {
+			names = append(names, item.name)
+		}
+		refreshAppearancePackages(nil, names)
 	}
+	pushBazaarChanged(pkgType)
+}
+
+// 集市包落盘并完成运行时处理后，通知所有前端更新本地安装状态。
+var pushBazaarChanged = func(pkgType string) {
+	util.BroadcastByType("main", "bazaarChanged", 0, "", []string{pkgType})
 }
 
 // InstallBazaarPackage 安装集市包，themeOptions 仅在 pkgType 为 "themes" 时生效
-func InstallBazaarPackage(pkgType, repoURL, repoHash, packageName string, themeOptions *ThemeInstallOptions) error {
-	meta, err := installBazaarPackage(pkgType, repoURL, repoHash, packageName)
+func InstallBazaarPackage(pkgType, repoURL, repoHash, repoRef, packageName string, themeOptions *ThemeInstallOptions) error {
+	return InstallBazaarPackageContext(context.Background(), pkgType, repoURL, repoHash, repoRef, packageName, themeOptions)
+}
+
+// InstallBazaarPackageContext 在下载、解压和替换前响应请求取消，替换完成后仍执行运行时刷新。
+func InstallBazaarPackageContext(ctx context.Context, pkgType, repoURL, repoHash, repoRef, packageName string, themeOptions *ThemeInstallOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	meta, err := installBazaarPackageContext(ctx, pkgType, repoURL, repoHash, repoRef, packageName)
 	if err != nil {
 		return err
 	}
@@ -609,16 +725,42 @@ func InstallBazaarPackage(pkgType, repoURL, repoHash, packageName string, themeO
 
 // InstallLocalBazaarPackage 安装上传的本地集市包。
 func InstallLocalBazaarPackage(archivePath, frontend string, overwrite bool) (result *LocalBazaarPackageInstallResult, err error) {
-	pkgType, pkg, sourcePath, cleanup, err := bazaar.ExtractLocalPackage(archivePath)
+	return InstallLocalBazaarPackageWithOptions(archivePath, frontend, overwrite, LocalBazaarInstallOptions{})
+}
+
+func InstallLocalBazaarPackageWithOptions(archivePath, frontend string, overwrite bool, options LocalBazaarInstallOptions) (result *LocalBazaarPackageInstallResult, err error) {
+	ctx := options.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if options.Recheck != nil {
+			if err := options.Recheck(); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	if err = check(); err != nil {
+		return nil, err
+	}
+	pkgType, pkg, sourcePath, packageHash, cleanup, err := bazaar.ExtractLocalPackageWithHashContext(ctx, archivePath, options.ExpectedPackageHash)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
+	if err = check(); err != nil {
+		return nil, err
+	}
 
 	result = &LocalBazaarPackageInstallResult{
 		PackageType:   pkgType,
 		PackageName:   pkg.Name,
 		MinAppVersion: pkg.MinAppVersion,
+		PackageHash:   packageHash,
 	}
 	installPath, _, err := getPackageInstallPath(pkgType, pkg.Name)
 	if err != nil {
@@ -635,25 +777,49 @@ func InstallLocalBazaarPackage(archivePath, frontend string, overwrite bool) (re
 		return result, ErrLocalBazaarPackageIncompatible
 	}
 
-	localBazaarInstallLock.Lock()
-	defer localBazaarInstallLock.Unlock()
-	_, statErr := os.Lstat(installPath)
+	if err = localBazaarInstallLock.Acquire(ctx, 1); err != nil {
+		return result, err
+	}
+	defer localBazaarInstallLock.Release(1)
+	if err = check(); err != nil {
+		return result, err
+	}
+	containsFile, statErr := bazaar.PackageDirContainsFile(installPath)
 	if statErr != nil && !os.IsNotExist(statErr) {
 		return result, statErr
 	}
-	result.Updated = statErr == nil
+	result.Updated = containsFile
 	if result.Updated && !overwrite {
 		return result, ErrLocalBazaarPackageExists
 	}
-	if err = bazaar.InstallLocalPackage(sourcePath, installPath, pkgType, pkg.Name, result.Updated); err != nil {
-		return result, fmt.Errorf(Conf.Language(46), pkg.Name, err)
+	if pkgType == "templates" {
+		if err = InvalidateTemplateHTTPFilePath(installPath); err != nil {
+			return result, err
+		}
 	}
+	installOptions := bazaar.PackageInstallOptions{ExpectedInstalledRevision: options.ExpectedInstalledRevision, Context: ctx, Recheck: check}
+	installed, err := bazaar.InstallLocalPackageWithOptions(sourcePath, installPath, pkgType, pkg.Name, result.Updated, installOptions)
+	if installed != nil {
+		result.InstalledRevision, result.PreviousRevision = installed.InstalledRevision, installed.PreviousRevision
+	}
+	if err != nil {
+		return result, err
+	}
+	IncSyncIfNeeded(installPath)
 	finishInstall(pkgType, []batchInstallItem{{name: pkg.Name, meta: installMeta{update: result.Updated}}}, nil, false)
 	return result, nil
 }
 
 // UpdateBazaarPackage 使用在线集市数据更新本地集市包
 func UpdateBazaarPackage(pkgType, packageName, frontend string) error {
+	return UpdateBazaarPackageContext(context.Background(), pkgType, packageName, frontend)
+}
+
+// UpdateBazaarPackageContext 保留在线索引的更新限制，并传递取消信号到安装提交前。
+func UpdateBazaarPackageContext(ctx context.Context, pkgType, packageName, frontend string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, _, err := getPackageInstallPath(pkgType, packageName); err != nil {
 		return err
 	}
@@ -668,7 +834,8 @@ func UpdateBazaarPackage(pkgType, packageName, frontend string) error {
 		if updated.Available.DisallowUpdate {
 			return errors.New("marketplace package update is not allowed")
 		}
-		return InstallBazaarPackage(pkgType, updated.Available.RepoURL, updated.Available.RepoHash, packageName, nil)
+		return InstallBazaarPackageContext(ctx, pkgType, updated.Available.RepoURL, updated.Available.RepoHash,
+			updated.Available.RepoRef, packageName, nil)
 	}
 	return errors.New("marketplace package update not found")
 }
@@ -692,6 +859,25 @@ func UninstallPackage(pkgType, packageName string) error {
 		return err
 	}
 
+	if pkgType == "plugins" {
+		pluginPublishLock.Lock()
+		defer pluginPublishLock.Unlock()
+		if err = removePluginPublishData(packageName); err != nil {
+			return err
+		}
+	}
+	// 删除可能部分成功，提前记录目录内是否存在参与同步的文件。
+	affectsSync := PathsAffectSync(installPath)
+	defer func() {
+		if affectsSync {
+			IncSync()
+		}
+	}()
+	if pkgType == "templates" {
+		if err = InvalidateTemplateHTTPFilePath(installPath); err != nil {
+			return err
+		}
+	}
 	err = bazaar.UninstallPackage(installPath)
 	if err != nil {
 		return fmt.Errorf(Conf.Language(47), err.Error())
@@ -699,7 +885,7 @@ func UninstallPackage(pkgType, packageName string) error {
 
 	// 删除集市包的持久化信息
 	bazaar.RemovePackageInfo(pkgType, packageName)
-	bazaar.RemoveInstalledPackageSizeCache(pkgType, packageName)
+	bazaar.InvalidateInstalledPackageCaches(pkgType, packageName)
 
 	switch pkgType {
 	case "plugins":
@@ -714,15 +900,13 @@ func UninstallPackage(pkgType, packageName string) error {
 		savePetals(petals)
 
 		uninstallPluginSet := hashset.New(packageName)
-		PushReloadPlugin(uninstallPluginSet, nil, nil, nil, "")
+		PushReloadPlugin(uninstallPluginSet, nil, nil, nil, "", "")
 	case "themes":
-		InitAppearance()
-		WatchThemes()
-		util.BroadcastByType("main", "setAppearance", 0, "", Conf.Appearance)
+		refreshAppearancePackages([]string{packageName}, nil)
 	case "icons":
-		InitAppearance()
-		util.BroadcastByType("main", "setAppearance", 0, "", Conf.Appearance)
+		refreshAppearancePackages(nil, []string{packageName})
 	}
+	pushBazaarChanged(pkgType)
 
 	return nil
 }

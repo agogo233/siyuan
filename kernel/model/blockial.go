@@ -1,18 +1,6 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package model
 
@@ -112,7 +100,7 @@ func SetBlockReminder(id, timed string) (err error) {
 		return
 	}
 
-	attrName := "custom-reminder-wechat"
+	attrName := reminderWechatAttr
 	if "0" == timed {
 		delete(attrs, attrName)
 		old := node.IALAttr(attrName)
@@ -140,14 +128,27 @@ func BatchSetBlockAttrs(blockAttrs []map[string]any) (err error) {
 	}
 
 	FlushTxQueue()
+	if handled, collectionErr := performCollectionAttributeOperations(blockAttrs, true); handled || collectionErr != nil {
+		return collectionErr
+	}
+	return batchSetBlockAttrs(blockAttrs, indexWriteTreeUpsertQueue)
+}
 
+// Validate the entire batch before publishing changes, then publish only persisted documents.
+func batchSetBlockAttrs(blockAttrs []map[string]any, writeTree func(*parse.Tree) error) (err error) {
 	var blockIDs []string
 	for _, blockAttr := range blockAttrs {
 		blockIDs = append(blockIDs, blockAttr["id"].(string))
 	}
 
 	trees := filesys.LoadTrees(blockIDs)
-	var nodes []*ast.Node
+	type attributeChange struct {
+		oldAttrs map[string]string
+		node     *ast.Node
+	}
+	changes := map[string][]attributeChange{}
+	var orderedTrees []*parse.Tree
+	seenTrees := map[string]bool{}
 	boxIcons := map[string]string{}
 	for _, blockAttr := range blockAttrs {
 		id := blockAttr["id"].(string)
@@ -169,36 +170,50 @@ func BatchSetBlockAttrs(blockAttrs []map[string]any) (err error) {
 				attrs["icon"] = boxIcons[tree.Box]
 			}
 		}
-		oldAttrs, e := setNodeAttrs0(node, attrs, tree.Box)
+		oldAttrs, e := setNodeAttrsWithTagDates(node, attrs, tree.Box)
 		if nil != e {
 			return e
 		}
 
-		cache.PutBlockIALInBox(node.ID, tree.Box, parse.IAL2Map(node.KramdownIAL))
-		pushBlockAttrs(oldAttrs, node)
-		nodes = append(nodes, node)
+		if !seenTrees[tree.ID] {
+			seenTrees[tree.ID] = true
+			orderedTrees = append(orderedTrees, tree)
+		}
+		changes[tree.ID] = append(changes[tree.ID], attributeChange{oldAttrs: oldAttrs, node: node})
 	}
 
-	for _, tree := range trees {
-		if err = indexWriteTreeUpsertQueue(tree); err != nil {
-			return
+	for i, tree := range orderedTrees {
+		if err = writeTree(tree); err != nil {
+			return fmt.Errorf("batch attribute write failed after saving %d of %d documents: %w", i, len(orderedTrees), err)
+		}
+		IncSync()
+		for _, change := range changes[tree.ID] {
+			newAttrs := parse.IAL2Map(change.node.KramdownIAL)
+			cache.PutBlockIALInBox(change.node.ID, tree.Box, newAttrs)
+			pushBlockAttrs(change.oldAttrs, change.node)
+			if html.EscapeAttrVal(change.oldAttrs["tags"]) != change.node.IALAttr("tags") {
+				ReloadTag()
+			}
+			if change.oldAttrs[DocSortModeAttr] != newAttrs[DocSortModeAttr] && ast.NodeDocument == change.node.Type {
+				cache.RemoveDocIALInBox(tree.Path, tree.Box)
+				cache.PutDocIALInBox(tree.Path, tree.Box, newAttrs)
+			}
+			pushDocSortModeChanged(change.oldAttrs, change.node, tree)
+		}
+		if icon, ok := boxIcons[tree.Box]; ok && IsBoxDoc(tree.Box, tree.ID) {
+			box := &Box{ID: tree.Box}
+			boxConf := box.GetConf()
+			oldIcon := boxConf.Icon
+			boxConf.Icon = icon
+			if err = box.SaveConf(boxConf); err != nil {
+				return fmt.Errorf("batch attribute write failed after saving %d of %d documents: %w", i+1, len(orderedTrees), err)
+			}
+			if oldIcon != icon {
+				pushNotebookIconChanged(tree.Box, icon)
+			}
 		}
 	}
-	for boxID, icon := range boxIcons {
-		box := &Box{ID: boxID}
-		boxConf := box.GetConf()
-		oldIcon := boxConf.Icon
-		boxConf.Icon = icon
-		if err = box.SaveConf(boxConf); err != nil {
-			return
-		}
-		if oldIcon != icon {
-			pushNotebookIconChanged(boxID, icon)
-		}
-	}
-
-	IncSync()
-	// 不做锚文本刷新
+	// 批量属性写入路径不刷新动态锚文本；需要刷新的调用方按 attrsAffectRefText 白名单自行触发。
 	return
 }
 
@@ -211,6 +226,9 @@ func SetBlockAttrs(id string, nameValues map[string]string) (err error) {
 	}
 
 	FlushTxQueue()
+	if handled, collectionErr := performCollectionAttributeOperations([]map[string]any{{"id": id, "attrs": nameValues}}, false); handled || collectionErr != nil {
+		return collectionErr
+	}
 
 	tree, err := LoadTreeByBlockID(id)
 	if err != nil {
@@ -241,11 +259,14 @@ func SetBlockAttrs(id string, nameValues map[string]string) (err error) {
 			}
 		}
 	}
+	if err == nil {
+		memoryCommittedSourcesChanged([]string{tree.ID})
+	}
 	return
 }
 
 func setNodeAttrs(node *ast.Node, tree *parse.Tree, nameValues map[string]string) (err error) {
-	oldAttrs, err := setNodeAttrs0(node, nameValues, tree.Box)
+	oldAttrs, err := setNodeAttrsWithTagDates(node, nameValues, tree.Box)
 	if err != nil {
 		return
 	}
@@ -253,11 +274,20 @@ func setNodeAttrs(node *ast.Node, tree *parse.Tree, nameValues map[string]string
 	if err = indexWriteTreeUpsertQueue(tree); err != nil {
 		return
 	}
+	if oldAttrs["tags"] != node.IALAttr("tags") {
+		ReloadTag()
+	}
 
 	IncSync()
-	cache.PutBlockIALInBox(node.ID, tree.Box, parse.IAL2Map(node.KramdownIAL))
+	newAttrs := parse.IAL2Map(node.KramdownIAL)
+	cache.PutBlockIALInBox(node.ID, tree.Box, newAttrs)
+	if oldAttrs[DocSortModeAttr] != newAttrs[DocSortModeAttr] && ast.NodeDocument == node.Type {
+		cache.RemoveDocIALInBox(tree.Path, tree.Box)
+		cache.PutDocIALInBox(tree.Path, tree.Box, newAttrs)
+	}
 
 	pushBlockAttrs(oldAttrs, node)
+	pushDocSortModeChanged(oldAttrs, node, tree)
 
 	if ("true" == oldAttrs[DocHiddenAttr]) != ("true" == nameValues[DocHiddenAttr]) {
 		ReloadFiletree()
@@ -301,8 +331,8 @@ func attrsAffectRefText(nameValues map[string]string) bool {
 // custom-sy-av-s-text-<avID> 属性派生，这些属性变更时需调用 updateAttributeViewBlockText
 // 同步到 AV JSON，否则数据库视图中显示的图标/内容不会更新。
 //
-// 该同步原本由 refreshDynamicRefText 顺带完成，但 #18058 的锚文本刷新优化用 attrsAffectRefText
-// 门槛拦截了非 name/title 属性的刷新，导致 icon 变更不再触发同步，故此处独立解耦触发
+// icon、name 与 custom-sy-av-s-text-<avID> 的变更必须由 attrsAffectAvBlock 独立触发；
+// 不要依赖 refreshDynamicRefText，它的 attrsAffectRefText 白名单只放行 name/title
 // （详见 https://github.com/siyuan-note/siyuan/issues/18204）。
 func attrsAffectAvBlock(nameValues map[string]string) bool {
 	for name := range nameValues {
@@ -326,18 +356,55 @@ func setNodeAttrsWithTx(tx *Transaction, node *ast.Node, tree *parse.Tree, nameV
 	tx.writeTree(tree)
 
 	IncSync()
-	cache.PutBlockIALInBox(node.ID, tree.Box, parse.IAL2Map(node.KramdownIAL))
-	pushBlockAttrs(oldAttrs, node)
+	newAttrs := parse.IAL2Map(node.KramdownIAL)
+	cache.PutBlockIALInBox(node.ID, tree.Box, newAttrs)
+	if oldAttrs[DocSortModeAttr] != newAttrs[DocSortModeAttr] && ast.NodeDocument == node.Type {
+		cache.RemoveDocIALInBox(tree.Path, tree.Box)
+		cache.PutDocIALInBox(tree.Path, tree.Box, newAttrs)
+	}
+	if state := tx.attributeViewAutomations; state != nil {
+		if state.blockAttrs == nil {
+			state.blockAttrs = map[string]*Operation{}
+		}
+		operation := blockAttrsOperation(oldAttrs, node)
+		if previous := state.blockAttrs[node.ID]; previous != nil {
+			operation.Data.(map[string]any)["old"] = previous.Data.(map[string]any)["old"]
+		}
+		operation.attributeViewAutomation = true
+		state.blockAttrs[node.ID] = operation
+	} else {
+		pushBlockAttrs(oldAttrs, node)
+	}
+	pushDocSortModeChanged(oldAttrs, node, tree)
 	return
 }
 
 func setNodeAttrs0(node *ast.Node, nameValues map[string]string, boxID string) (oldAttrs map[string]string, err error) {
+	oldAttrs, err = setNodeAttrsData(node, nameValues, boxID)
+	if err == nil && html.EscapeAttrVal(oldAttrs["tags"]) != node.IALAttr("tags") {
+		ReloadTag()
+	}
+	return
+}
+
+func setNodeAttrsData(node *ast.Node, nameValues map[string]string, boxID string) (oldAttrs map[string]string, err error) {
+	if node.DocumentTitle != nil {
+		for name, value := range nameValues {
+			if strings.EqualFold(name, "title") && value != treenode.ReadDocumentTitle(node).Text ||
+				strings.EqualFold(name, treenode.DocumentTitleEmptyAttr) && value != node.IALAttr(treenode.DocumentTitleEmptyAttr) {
+				return nil, &TxErr{code: TxErrCodePushMsg, msg: Conf.Language(446), cause: treenode.ErrRichDocumentTitleWrite}
+			}
+		}
+	}
+	if err = treenode.ValidateTabsAttrs(node, nameValues); nil != err {
+		return
+	}
 	// 加密笔记本不支持书签和标签（依赖全局 SQLite 聚合，加密笔记本是孤岛）
 	if IsEncryptedBox(boxID) && boxID != "" {
 		for name := range nameValues {
 			switch strings.ToLower(name) {
 			case "bookmark", "tags":
-				err = errors.New(Conf.Language(313))
+				err = fmt.Errorf(Conf.Language(390), name)
 				return
 			}
 		}
@@ -355,6 +422,9 @@ func setNodeAttrs0(node *ast.Node, nameValues map[string]string, boxID string) (
 		value = util.RemoveInvalidRetainCtrl(value)
 		value = strings.TrimSpace(value)
 		lowerName := strings.ToLower(name)
+		if lowerName == treenode.TagCreatedAttr {
+			continue
+		}
 		// 转换为小写再验证属性名
 		if !isValidAttrName(lowerName) {
 			err = errors.New(Conf.Language(25) + " [" + node.ID + "]")
@@ -363,6 +433,20 @@ func setNodeAttrs0(node *ast.Node, nameValues map[string]string, boxID string) (
 		if lowerName == "data-task" {
 			err = errors.New(`setting or removing [data-task] attribute is not allowed via this interface. Please use "/api/block/updateTaskListItemMarker" or "/api/block/batchUpdateTaskListItemMarker" to update the task list item marker`)
 			return
+		}
+		if DocSortModeAttr == lowerName {
+			if ast.NodeDocument != node.Type || IsBoxDoc(boxID, node.ID) {
+				err = fmt.Errorf("attribute [%s] is only supported on regular document roots", DocSortModeAttr)
+				return
+			}
+			if "" != value {
+				sortMode, parseErr := strconv.Atoi(value)
+				if nil != parseErr || !IsValidDocSortMode(sortMode) {
+					err = fmt.Errorf("invalid document sort mode [%s]", value)
+					return
+				}
+				value = strconv.Itoa(sortMode)
+			}
 		}
 
 		// 处理文档标签 https://github.com/siyuan-note/siyuan/issues/13311
@@ -408,9 +492,6 @@ func setNodeAttrs0(node *ast.Node, nameValues map[string]string, boxID string) (
 
 	node.KramdownIAL = parse.Map2IAL(newAttrsUnEsc)
 
-	if html.EscapeAttrVal(oldAttrs["tags"]) != newAttrsUnEsc["tags"] {
-		ReloadTag()
-	}
 	return
 }
 
@@ -418,6 +499,12 @@ func setNodeAttrs0(node *ast.Node, nameValues map[string]string, boxID string) (
 func isValidAttrName(name string) bool {
 	n := len(name)
 	if n == 0 {
+		return false
+	}
+
+	// 事件处理器属性名（on*）写入 DOM 后会被浏览器当作脚本执行，不允许持久化为 IAL
+	// https://github.com/siyuan-note/siyuan/security/advisories/GHSA-x62v-7955-xx6v
+	if isHandlerAttrName(name) {
 		return false
 	}
 
@@ -446,6 +533,45 @@ func isValidAttrName(name string) bool {
 
 	// 非自定义属性
 	return validateChars(name, 1, n)
+}
+
+// isHandlerAttrName 判断 IAL 属性名是否为事件处理器属性（on*）。
+func isHandlerAttrName(name string) bool {
+	return strings.HasPrefix(strings.ToLower(name), "on")
+}
+
+// filterHandlerIALAttrs 返回移除事件处理器属性后的 IAL 副本。
+// 历史数据、.sy.zip 导入和外部 Markdown 可能已经带有这类属性名，输出边界需要再次过滤。
+func filterHandlerIALAttrs(ial map[string]string) map[string]string {
+	if 0 == len(ial) {
+		return ial
+	}
+	ret := make(map[string]string, len(ial))
+	for name, value := range ial {
+		if isHandlerAttrName(name) {
+			continue
+		}
+		ret[name] = value
+	}
+	return ret
+}
+
+// filterHandlerIALInTree 移除树中所有节点 IAL 的事件处理器属性。
+func filterHandlerIALInTree(root *ast.Node) {
+	ast.Walk(root, func(node *ast.Node, entering bool) ast.WalkStatus {
+		if !entering || 0 == len(node.KramdownIAL) {
+			return ast.WalkContinue
+		}
+		filtered := node.KramdownIAL[:0]
+		for _, kv := range node.KramdownIAL {
+			if 2 > len(kv) || isHandlerAttrName(kv[0]) {
+				continue
+			}
+			filtered = append(filtered, kv)
+		}
+		node.KramdownIAL = filtered
+		return ast.WalkContinue
+	})
 }
 
 // validateChars 验证从指定索引开始的字符是否合法（小写字母、数字、连字符）
@@ -491,16 +617,20 @@ func normalizeIconValue(value string) string {
 	return ret
 }
 
-func pushBlockAttrs(oldAttrs map[string]string, node *ast.Node) {
-	newAttrs := parse.IAL2Map(node.KramdownIAL)
+func blockAttrsOperation(oldAttrs map[string]string, node *ast.Node) *Operation {
+	// 推送的 new 由前端直接写入块元素，事件处理器属性名在推送前过滤，覆盖 .sy 导入与历史数据中已存在的属性
+	newAttrs := filterHandlerIALAttrs(parse.IAL2Map(node.KramdownIAL))
 	data := map[string]any{"old": oldAttrs, "new": newAttrs}
 	if "" != node.AttributeViewType {
 		data["data-av-type"] = node.AttributeViewType
 	}
-	doOp := &Operation{Action: "updateAttrs", Data: data, ID: node.ID, RootID: treenode.TreeRoot(node).ID}
+	return &Operation{Action: "updateAttrs", Data: data, ID: node.ID, RootID: treenode.TreeRoot(node).ID}
+}
+
+func pushBlockAttrs(oldAttrs map[string]string, node *ast.Node) {
 	evt := util.NewCmdResult("transactions", 0, util.PushModeBroadcast)
 	evt.Data = []*Transaction{{
-		DoOperations:   []*Operation{doOp},
+		DoOperations:   []*Operation{blockAttrsOperation(oldAttrs, node)},
 		UndoOperations: []*Operation{},
 	}}
 	util.PushEvent(evt)

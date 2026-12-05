@@ -1,30 +1,25 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package model
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/siyuan-note/siyuan/kernel/util"
+	"golang.org/x/image/bmp"
 )
 
 func TestIsSYNotebookExport(t *testing.T) {
@@ -45,6 +40,111 @@ func TestIsSYNotebookExport(t *testing.T) {
 				t.Fatalf("isSYNotebookExport() = %v, want %v", got, test.want)
 			}
 		})
+	}
+}
+
+func TestBuildImportedSYSortValues(t *testing.T) {
+	first := &importedSYSortDoc{
+		oldID: "20260801000001-aaaaaaa", newID: "20260801000001-newaaaa", sourcePath: "/20260801000001-aaaaaaa.sy"}
+	second := &importedSYSortDoc{
+		oldID: "20260801000002-bbbbbbb", newID: "20260801000002-newbbbb", sourcePath: "/20260801000002-bbbbbbb.sy"}
+	childOld := &importedSYSortDoc{
+		oldID: "20260801000003-ccccccc", newID: "20260801000003-newcccc",
+		sourcePath: "/20260801000001-aaaaaaa/20260801000003-ccccccc.sy"}
+	childNew := &importedSYSortDoc{
+		oldID: "20260801000004-ddddddd", newID: "20260801000004-newdddd",
+		sourcePath: "/20260801000001-aaaaaaa/20260801000004-ddddddd.sy"}
+	hidden := &importedSYSortDoc{
+		oldID: "20260801000005-eeeeeee", newID: "20260801000005-neweeee",
+		sourcePath: "/20260801000005-eeeeeee.sy", hidden: true}
+	importedDocs := []*importedSYSortDoc{first, second, childOld, childNew, hidden}
+	sourceSortIDs := map[string]int{first.oldID: 20, second.oldID: 10}
+	existingRootIDs := []string{"existing-first", "existing-second"}
+
+	tests := []struct {
+		name           string
+		createDocAtTop bool
+		want           map[string]int
+	}{
+		{
+			name:           "prepend batch",
+			createDocAtTop: true,
+			want: map[string]int{
+				second.newID: 1, first.newID: 2, "existing-first": 3, "existing-second": 4,
+				childNew.newID: 1, childOld.newID: 2,
+			},
+		},
+		{
+			name: "append batch",
+			want: map[string]int{
+				"existing-first": 1, "existing-second": 2, second.newID: 3, first.newID: 4,
+				childNew.newID: 1, childOld.newID: 2,
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := buildImportedSYSortValues(importedDocs, sourceSortIDs, existingRootIDs, test.createDocAtTop)
+			assertImportedSYSortValues(t, got, test.want)
+			if _, ok := got[hidden.newID]; ok {
+				t.Fatalf("hidden notebook document received a sort value")
+			}
+		})
+	}
+}
+
+func TestBuildImportedSYSortValuesWithoutSourceSort(t *testing.T) {
+	older := &importedSYSortDoc{
+		oldID: "20260801000001-aaaaaaa", newID: "20260801000001-newaaaa", sourcePath: "/20260801000001-aaaaaaa.sy"}
+	newer := &importedSYSortDoc{
+		oldID: "20260801000002-bbbbbbb", newID: "20260801000002-newbbbb", sourcePath: "/20260801000002-bbbbbbb.sy"}
+
+	got := buildImportedSYSortValues([]*importedSYSortDoc{older, newer}, nil, []string{"existing"}, true)
+	assertImportedSYSortValues(t, got, map[string]int{newer.newID: 1, older.newID: 2, "existing": 3})
+}
+
+func TestImportedSYRootIDs(t *testing.T) {
+	rootB := &importedSYSortDoc{newID: "root-b", sourcePath: "/root-b.sy"}
+	rootA := &importedSYSortDoc{newID: "root-a", sourcePath: "/root-a.sy"}
+	child := &importedSYSortDoc{newID: "child", sourcePath: "/root-a/child.sy"}
+	hidden := &importedSYSortDoc{newID: "hidden", sourcePath: "/hidden.sy", hidden: true}
+
+	got := importedSYRootIDs([]*importedSYSortDoc{rootB, nil, child, hidden, rootA})
+	assertStringSlice(t, got, []string{"root-a", "root-b"})
+}
+
+func TestImportedTreeRootIDs(t *testing.T) {
+	spool := &markdownImportSpool{entries: []markdownImportEntry{
+		{id: "root-b", path: "/target/root-b.sy"},
+		{id: "child", path: "/target/root-b/child.sy"},
+		{id: "root-a", path: "/target/root-a.sy"},
+		{id: "other", path: "/other.sy"},
+	}}
+	got := spool.rootIDs("/target")
+	assertStringSlice(t, got, []string{"root-a", "root-b"})
+}
+
+func assertStringSlice(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("string slice length = %d, want %d: got=%v", len(got), len(want), got)
+	}
+	for i, wantValue := range want {
+		if got[i] != wantValue {
+			t.Fatalf("string slice item %d = %q, want %q: got=%v", i, got[i], wantValue, got)
+		}
+	}
+}
+
+func assertImportedSYSortValues(t *testing.T, got, want map[string]int) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("sort value count = %d, want %d: got=%v", len(got), len(want), got)
+	}
+	for id, wantValue := range want {
+		if gotValue, ok := got[id]; !ok || gotValue != wantValue {
+			t.Fatalf("sort value for [%s] = %d, want %d: got=%v", id, gotValue, wantValue, got)
+		}
 	}
 }
 
@@ -155,6 +255,119 @@ func TestHTML2TreeUsesExistingNotebookAssets(t *testing.T) {
 	}
 	if strings.Contains(assets[0], "?box=") {
 		t.Fatalf("ordinary notebook asset reference contains box query: %q", assets[0])
+	}
+}
+
+func TestHTML2TreeCanSkipEmbeddedAssetWrites(t *testing.T) {
+	originalDataDir := util.DataDir
+	util.DataDir = t.TempDir()
+	t.Cleanup(func() {
+		util.DataDir = originalDataDir
+	})
+
+	boxID := "20260826000000-htmlimg"
+	boxAssetsDir := filepath.Join(util.DataDir, boxID, "assets")
+	options := HTML2TreeOptions{SkipBase64Assets: true, SkipInlineSVGAssets: true}
+	HTML2TreeWithOptions(`<img alt="diagram" src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">`,
+		util.NewLute(), boxID, options)
+	HTML2TreeWithOptions(`<pre class="language-html"><svg><rect width="1" height="1"></rect></svg></pre>`,
+		util.NewLute(), boxID, options)
+
+	for _, assetsDir := range []string{boxAssetsDir, filepath.Join(util.DataDir, "assets")} {
+		if _, err := os.Stat(assetsDir); !os.IsNotExist(err) {
+			t.Fatalf("asset directory was created during non-writing conversion: path=%q err=%v", assetsDir, err)
+		}
+	}
+}
+
+func TestHTML2TreeUsesBase64ImageContentType(t *testing.T) {
+	originalDataDir := util.DataDir
+	util.DataDir = t.TempDir()
+	t.Cleanup(func() {
+		util.DataDir = originalDataDir
+	})
+
+	assetsDir := filepath.Join(util.DataDir, "assets")
+	if err := os.MkdirAll(assetsDir, 0755); nil != err {
+		t.Fatal(err)
+	}
+	source := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	var jpegData bytes.Buffer
+	if err := jpeg.Encode(&jpegData, source, &jpeg.Options{Quality: 90}); nil != err {
+		t.Fatal(err)
+	}
+	dataURL := "data:image/PNG;charset=binary;base64," + base64.StdEncoding.EncodeToString(jpegData.Bytes())
+	tree, _ := HTML2Tree(`<img alt="diagram" src="`+dataURL+`">`, util.NewLute(), "")
+
+	entries, err := os.ReadDir(assetsDir)
+	if nil != err {
+		t.Fatal(err)
+	}
+	if 1 != len(entries) {
+		t.Fatalf("asset count = %d, want 1", len(entries))
+	}
+	if ".jpg" != filepath.Ext(entries[0].Name()) {
+		t.Fatalf("asset extension = %q, want .jpg", filepath.Ext(entries[0].Name()))
+	}
+	stored, err := os.ReadFile(filepath.Join(assetsDir, entries[0].Name()))
+	if nil != err {
+		t.Fatal(err)
+	}
+	if _, format, decodeErr := image.Decode(bytes.NewReader(stored)); nil != decodeErr {
+		t.Fatal(decodeErr)
+	} else if "jpeg" != format {
+		t.Fatalf("stored format = %q, want jpeg", format)
+	}
+	assets := getAssetsLinkDests(tree.Root, false)
+	if 1 != len(assets) || !strings.HasSuffix(assets[0], ".jpg") {
+		t.Fatalf("converted asset references = %v, want one JPEG reference", assets)
+	}
+}
+
+func TestNormalizeBase64RasterImage(t *testing.T) {
+	source := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	source.Set(0, 0, color.RGBA{R: 255, A: 255})
+	source.Set(1, 0, color.RGBA{G: 255, A: 255})
+	source.Set(0, 1, color.RGBA{B: 255, A: 255})
+	source.Set(1, 1, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+
+	tests := []struct {
+		name       string
+		encode     func(*bytes.Buffer) error
+		wantExt    string
+		wantFormat string
+	}{
+		{name: "PNG", encode: func(buf *bytes.Buffer) error { return png.Encode(buf, source) }, wantExt: ".png", wantFormat: "png"},
+		{name: "JPEG", encode: func(buf *bytes.Buffer) error {
+			return jpeg.Encode(buf, source, &jpeg.Options{Quality: 90})
+		}, wantExt: ".jpg", wantFormat: "jpeg"},
+		{name: "GIF", encode: func(buf *bytes.Buffer) error { return gif.Encode(buf, source, nil) }, wantExt: ".png", wantFormat: "png"},
+		{name: "BMP", encode: func(buf *bytes.Buffer) error { return bmp.Encode(buf, source) }, wantExt: ".png", wantFormat: "png"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var sourceData bytes.Buffer
+			if err := test.encode(&sourceData); nil != err {
+				t.Fatal(err)
+			}
+			normalized, ext, err := normalizeBase64RasterImage(sourceData.Bytes())
+			if nil != err {
+				t.Fatal(err)
+			}
+			if ext != test.wantExt {
+				t.Fatalf("normalized extension = %q, want %q", ext, test.wantExt)
+			}
+			if _, format, decodeErr := image.Decode(bytes.NewReader(normalized)); nil != decodeErr {
+				t.Fatal(decodeErr)
+			} else if format != test.wantFormat {
+				t.Fatalf("normalized format = %q, want %q", format, test.wantFormat)
+			}
+		})
+	}
+
+	if _, _, err := normalizeBase64RasterImage([]byte("not an image")); nil == err {
+		t.Fatal("invalid raster image was accepted")
 	}
 }
 

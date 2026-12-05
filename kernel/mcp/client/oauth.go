@@ -1,18 +1,6 @@
-// SiYuan - From thought to insight, with agents
+// SiYuan - https://github.com/siyuan-note/siyuan
 // Copyright (c) 2020-present, b3log.org
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 package client
 
@@ -57,6 +45,8 @@ type oauthFlow struct {
 	Issuer  string
 	Result  chan oauthCallbackResult
 	Expires time.Time
+	// RequireIssuerParameter 记录授权服务器元数据的 RFC 9207 声明，为 true 时回调必须携带 iss。
+	RequireIssuerParameter bool
 }
 
 var oauthFlows = struct {
@@ -274,7 +264,7 @@ func (h *mcpOAuthHandler) Authorize(ctx context.Context, req *http.Request, resp
 	if len(scopes) == 0 {
 		scopes = append(scopes, asm.ScopesSupported...)
 	}
-	for _, scope := range strings.Fields(bearerChallengeParam(challenges, "scope")) {
+	for scope := range strings.FieldsSeq(bearerChallengeParam(challenges, "scope")) {
 		if !slices.Contains(scopes, scope) {
 			scopes = append(scopes, scope)
 		}
@@ -361,10 +351,11 @@ func (h *mcpOAuthHandler) Authorize(ctx context.Context, req *http.Request, resp
 		oauth2.SetAuthURLParam("resource", prm.Resource))
 
 	flow := &oauthFlow{
-		State:   state,
-		Issuer:  asm.Issuer,
-		Result:  make(chan oauthCallbackResult, 1),
-		Expires: time.Now().Add(oauthAuthorizationTimeout),
+		State:                  state,
+		Issuer:                 asm.Issuer,
+		Result:                 make(chan oauthCallbackResult, 1),
+		Expires:                time.Now().Add(oauthAuthorizationTimeout),
+		RequireIssuerParameter: asm.AuthorizationResponseIssParameterSupported,
 	}
 	oauthFlows.Lock()
 	oauthFlows.items[flowID] = flow
@@ -594,6 +585,10 @@ func CompleteMCPOAuth(flowID, code, state, callbackError, issuer string) error {
 	if state != flow.State {
 		oauthFlows.Unlock()
 		return fmt.Errorf("OAuth state mismatch")
+	}
+	if issuer == "" && flow.RequireIssuerParameter {
+		oauthFlows.Unlock()
+		return fmt.Errorf("OAuth issuer parameter missing")
 	}
 	if issuer != "" && issuer != flow.Issuer {
 		oauthFlows.Unlock()

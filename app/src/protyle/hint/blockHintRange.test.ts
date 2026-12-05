@@ -1,6 +1,15 @@
 import {describe, it} from "node:test";
 import * as assert from "node:assert/strict";
-import {getBlockHintTriggerOffset} from "./blockHintRange";
+import {
+    endsWithMultiCharHintPrefix,
+    getBlockHintTriggerOffset,
+    getBlockRefStaticText,
+    isBlockHintQueryAtCaret,
+    shouldAutoCloseRefBrackets,
+    shouldCaptureHintUndoFocus,
+    shouldIgnoreHintTrigger,
+    stripBlockHintCloseKey,
+} from "./blockHintRange";
 
 describe("getBlockHintTriggerOffset", () => {
     it("uses the latest overlapping trigger inside existing closing markers", () => {
@@ -50,4 +59,119 @@ describe("getBlockHintTriggerOffset", () => {
 
         assert.equal(text.substring(triggerOffset + 2), "foo]]");
     });
+});
+
+describe("isBlockHintQueryAtCaret", () => {
+    it("recognizes an unfinished query around the caret", () => {
+        assert.equal(isBlockHintQueryAtCaret("prefix [[que", "ry", "[[", "]]", 512), true);
+        assert.equal(isBlockHintQueryAtCaret("prefix ((query", "", "((", "))", 512), true);
+    });
+
+    it("keeps a query editable before its closing marker", () => {
+        assert.equal(isBlockHintQueryAtCaret("[[que", "ry]]", "[[", "]]", 512), true);
+    });
+
+    it("rejects text outside a valid query", () => {
+        assert.equal(isBlockHintQueryAtCaret("plain text", "", "[[", "]]", 512), false);
+        assert.equal(isBlockHintQueryAtCaret("[[ query", "", "[[", "]]", 512), false);
+        assert.equal(isBlockHintQueryAtCaret("[[12345", "", "[[", "]]", 5), false);
+    });
+});
+
+describe("getBlockRefStaticText", () => {
+    it("preserves the complete toolbar selection", () => {
+        assert.equal(getBlockRefStaticText("旧的开始", "((", false), "旧的开始");
+        assert.equal(getBlockRefStaticText("((literal", "((", false), "((literal");
+    });
+
+    it("removes the trigger from an inline block hint", () => {
+        assert.equal(getBlockRefStaticText("[[旧的开始", "[[", true), "旧的开始");
+        assert.equal(getBlockRefStaticText("((query", "((", true), "query");
+    });
+
+    it("removes a manually typed closing marker from an inline block hint", () => {
+        assert.equal(getBlockRefStaticText("[[Title]]", "[[", true, "]]"), "Title");
+        assert.equal(getBlockRefStaticText("【【标题】】", "【【", true, "】】"), "标题");
+        assert.equal(getBlockRefStaticText("[[Title]]", "[[", false, "]]"), "[[Title]]");
+    });
+});
+
+describe("stripBlockHintCloseKey", () => {
+    it("removes only a complete trailing closing marker", () => {
+        assert.equal(stripBlockHintCloseKey("Title]]", "]]"), "Title");
+        assert.equal(stripBlockHintCloseKey("query))", "))"), "query");
+        assert.equal(stripBlockHintCloseKey("Title]", "]]"), "Title]");
+        assert.equal(stripBlockHintCloseKey("[draft] notes", "]]"), "[draft] notes");
+        assert.equal(stripBlockHintCloseKey("]]", "]]"), "");
+        assert.equal(stripBlockHintCloseKey("Title]]", undefined), "Title]]");
+    });
+});
+
+describe("shouldIgnoreHintTrigger", () => {
+    const blockHintKeys = ["((", "[[", "（（", "【【"];
+
+    it("keeps block reference queries intact when slash hints appear inside them", () => {
+        assert.equal(shouldIgnoreHintTrigger("[[", "、", blockHintKeys), true);
+        assert.equal(shouldIgnoreHintTrigger("((", "/", blockHintKeys), true);
+        assert.equal(shouldIgnoreHintTrigger("[[", "#", blockHintKeys), true);
+        assert.equal(shouldIgnoreHintTrigger("[[", ":", blockHintKeys), true);
+    });
+
+    it("does not block unrelated hint contexts", () => {
+        assert.equal(shouldIgnoreHintTrigger("", "、", blockHintKeys), false);
+        assert.equal(shouldIgnoreHintTrigger("#", "、", blockHintKeys), true);
+        assert.equal(shouldIgnoreHintTrigger("、", "[[", blockHintKeys), false);
+    });
+});
+
+describe("shouldCaptureHintUndoFocus", () => {
+    const blockHintKeys = ["((", "[[", "（（", "【【"];
+
+    it("captures block hint focus in all editors", () => {
+        assert.equal(shouldCaptureHintUndoFocus("[[", blockHintKeys), true);
+    });
+
+    it("captures slash hint focus in all editors", () => {
+        assert.equal(shouldCaptureHintUndoFocus("/", blockHintKeys), true);
+        assert.equal(shouldCaptureHintUndoFocus("、", blockHintKeys), true);
+    });
+
+    it("captures slash emoji focus in regular editors", () => {
+        assert.equal(shouldCaptureHintUndoFocus("/", blockHintKeys, "emoji"), true);
+        assert.equal(shouldCaptureHintUndoFocus("、", blockHintKeys, "emoji"), true);
+    });
+
+    it("does not change unrelated hint focus handling", () => {
+        assert.equal(shouldCaptureHintUndoFocus("#", blockHintKeys), false);
+    });
+});
+
+describe("endsWithMultiCharHintPrefix", () => {
+    const hintKeys = ["((", "【【", "[[", "{{", "#", "/", "、", ":"];
+
+    it("ends the current hint when another multi-character hint starts", () => {
+        assert.equal(endsWithMultiCharHintPrefix("2【", hintKeys), true);
+        assert.equal(endsWithMultiCharHintPrefix("query[", hintKeys), true);
+    });
+
+    it("keeps the current hint active for ordinary query text", () => {
+        assert.equal(endsWithMultiCharHintPrefix("2级", hintKeys), false);
+        assert.equal(endsWithMultiCharHintPrefix("2", hintKeys), false);
+    });
+});
+
+describe("auto-closing reference brackets", () => {
+    it("inserts closing brackets only right after a new [[", () => {
+        assert.equal(shouldAutoCloseRefBrackets("note [[", ""), true);
+        assert.equal(shouldAutoCloseRefBrackets("[[", " tail"), true);
+        assert.equal(shouldAutoCloseRefBrackets("[[", "]]"), false);
+        assert.equal(shouldAutoCloseRefBrackets("[", ""), false);
+        assert.equal(shouldAutoCloseRefBrackets("[[Title", ""), false);
+        assert.equal(shouldAutoCloseRefBrackets("note 【【", "", "【【"), true);
+        assert.equal(shouldAutoCloseRefBrackets("【【", "】】", "【【"), false);
+        assert.equal(shouldAutoCloseRefBrackets("【【", "】", "【【"), false);
+        assert.equal(shouldAutoCloseRefBrackets("【", "", "【【"), false);
+        assert.equal(shouldAutoCloseRefBrackets("【【标题", "", "【【"), false);
+    });
+
 });
