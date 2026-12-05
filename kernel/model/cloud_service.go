@@ -327,6 +327,7 @@ func refreshUser() {
 
 func refreshCheckDownloadInstallPkg() {
 	defer logging.Recover()
+	return
 
 	time.Sleep(3 * time.Minute)
 	checkDownloadInstallPkg(true)
@@ -334,6 +335,7 @@ func refreshCheckDownloadInstallPkg() {
 
 func refreshAnnouncement() {
 	defer logging.Recover()
+	return
 
 	time.Sleep(1 * time.Minute)
 	announcementConf := filepath.Join(util.HomeDir, ".config", "siyuan", "announcement.json")
