@@ -1,0 +1,17 @@
+services:
+  siyuan:
+    image: ${SIYUAN_IMAGE:-ghcr.io/agogo233/siyuan:master}
+    container_name: siyuan
+    command: ['serve', '--workspace=/siyuan/workspace/', '--accessAuthCode=${AuthCode:?Set AuthCode}']
+    ports:
+      - "6806:6806"
+    volumes:
+      - ./siyuan-workspace:/siyuan/workspace
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      # 设置该变量后每次启动都会覆盖设置中保存的界面语言，留空则沿用设置中的语言。
+      - SIYUAN_LANG=${SIYUAN_LANG-}
+    restart: unless-stopped
+    stop_grace_period: 30s
