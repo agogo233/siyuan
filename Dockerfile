@@ -1,7 +1,8 @@
 ARG ALPINE_IMAGE=alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
 ARG GO_IMAGE=golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab
 ARG ONNX_VERSION=1.24.3
-ARG ONNX_IMAGE=onnx-artifact
+# 默认使用空产物目录跳过重量级 ONNX 编译，完整 OCR 运行时通过 --build-arg ONNX_IMAGE=onnx-artifact 启用。
+ARG ONNX_IMAGE=onnx-empty
 
 FROM --platform=$BUILDPLATFORM node:22@sha256:0e5f906573693feaa1e21057ebdcfdb5bd5021f050b2dc7c9deceb629c7da2a8 AS node-build
 
@@ -136,6 +137,10 @@ ARG ONNX_VERSION
 LABEL org.siyuan.onnx.inputs="${ONNX_INPUT_KEY}" org.siyuan.onnx.platform="${TARGETPLATFORM}" org.siyuan.onnx.version="${ONNX_VERSION}"
 RUN apk add --no-cache libstdc++
 COPY --from=onnx-build /onnx-artifacts /onnx-artifacts
+
+# 跳过 ONNX 编译时的占位产物目录，保证后续 COPY 步骤有效，镜像内的 OCR 功能不可用。
+FROM ${ALPINE_IMAGE} AS onnx-empty
+RUN mkdir -p /onnx-artifacts && touch /onnx-artifacts/.keep
 
 # 发布构建传入不可变的产物摘要；未指定时仍支持从源码独立构建。
 FROM ${ONNX_IMAGE} AS onnx-runtime
