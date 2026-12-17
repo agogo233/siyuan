@@ -40,7 +40,7 @@ jobs:
         with:
           images: ${{ env.IMAGE_NAME }}
           tags: |
-            type=ref
+            type=branch
             type=raw,value=latest,enable={{is_default_branch}}
 
       - uses: docker/build-push-action@v6
