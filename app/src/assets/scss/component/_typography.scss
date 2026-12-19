@@ -7,6 +7,13 @@
   src: url(../../../appearance/fonts/JetBrainsMono-2.304/JetBrainsMono-Regular.woff2) format('woff2');
 }
 
+@font-face {
+  font-family: 'LXGWWenKaiGBLite-Regular';
+  /*! /* webpackIgnore: true */
+  src: url(../../../appearance/fonts/LxgwWenKaiGB-Lite-1.521/LXGWWenKaiGBLite-Regular.ttf) format('truetype');
+  font-display: swap;
+}
+
 .b3-typography,
 .protyle-wysiwyg,
 .table__cell-rich,

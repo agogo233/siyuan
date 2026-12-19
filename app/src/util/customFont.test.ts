@@ -42,9 +42,11 @@ for (const container of ["docker", "android", "ios", "harmony", "std", "unknown"
         const result = await availableFonts.loadAvailableFonts();
         const supported = ["docker", "android", "ios", "harmony"].includes(container);
         assert.equal(customRequests, supported ? 1 : 0);
-        assert.equal(result.fontItems.length, supported ? 1 : 0);
+        // 内置字体 LXGWWenKaiGBLite-Regular 始终位于列表首位。
+        assert.equal(result.fontItems.length, supported ? 2 : 1);
+        assert.equal(result.fontItems[0].family, "LXGWWenKaiGBLite-Regular");
         if (supported) {
-            assert.equal(result.fontItems[0].family, font.family);
+            assert.equal(result.fontItems[1].family, font.family);
         }
     });
 }
@@ -89,7 +91,7 @@ test("one unavailable font source does not hide the other source", async () => {
                 },
             },
         });
-        assert.equal((await availableFonts.loadAvailableFonts()).fontItems[0].family, font.family);
+        assert.equal((await availableFonts.loadAvailableFonts()).fontItems[1].family, font.family);
     }
 });
 
